@@ -35,7 +35,7 @@ Archived threads import as Settled and remain searchable.
   --archive-days N    Include active and recently archived threads (default all)
   --unarchive-days N  Instead import recent archives as active and older ones as archived
   --exec MODE         keep, archive or skip Codex exec threads (default skip)
-  --enable-tasks      Enable imported scheduled tasks that are enabled in the source
+  --enable-tasks      Enable new scheduled tasks that are enabled in Antigravity (disable them there)
   --repos PATH        Look for missing checkouts under PATH/{owner/}repo
   --map FROM=PATH     Map a source cwd, Git URL, project ID, sidecar ID, or "automations" (repeatable)
   --list              Show counts by project
