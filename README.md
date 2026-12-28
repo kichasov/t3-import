@@ -3,8 +3,8 @@
 Bring local Codex, Claude Code, and Antigravity conversations into T3 Code. Sessions from linked Git worktrees share
 one project in the sidebar. The importer runs locally with Node.js 24 or later and Git. It has no npm dependencies.
 
-Tested on macOS with Node.js 26 and T3 Code 0.1.15, 0.1.16, 0.1.17 and 0.1.18-nightly.20261222.6614. The importer
-accepts SQLite migrations 133–176, which cover these versions, and refuses others, such as later nightly builds.
+Tested on macOS with Node.js 26 and T3 Code 0.1.15, 0.1.16, 0.1.17, and 0.1.18-nightly (through migration 190). The
+importer accepts SQLite migrations 133–190, which cover these versions, and refuses others, such as later nightly builds.
 It writes to internal T3 tables, so try a copy of your profile first.
 
 ## Preview
@@ -78,6 +78,26 @@ It does not append messages or change the archive status of previously imported 
   provider session. A session with no recorded model gets the default model that T3 Code 0.1.17 uses
   for its provider.
 
+### Scheduled automations (Antigravity)
+
+Antigravity scheduled automations defined as `"builtin": "schedule"` sidecars under `../config/sidecars/*/sidecar.json`
+import into T3 Code's `scheduled_tasks` table.
+
+- Imported tasks start disabled (`enabled = 0`) with `runtime_mode = auto` so they do not run in both Antigravity and
+  T3 Code at the same time. Pass `--enable-tasks` to keep tasks enabled when `config.json` marks them enabled.
+- Only `agentapi new-conversation` automations are imported. Custom wrapper scripts and cron expressions that T3 Code
+  cannot represent (such as monthly schedules or multiple times per day) are reported on stderr and skipped.
+- Fixed-time cron schedules (`M H * * *`, `M H * * DOW`, `@daily`, `@midnight`, `@weekly`) convert `CRON_TZ=` / `TZ=`
+  into the local timezone as T3 `fixed_time` entries. Uniform intervals (`@hourly`, `@every <duration>`, `* * * * *`,
+  `*/N * * * *` dividing 60, `M * * * *`, `M */N * * *` dividing 24) map to T3 `interval` entries.
+- `--reuse-conversation` maps to `thread_mode = continue`; other automations use `new_thread`. Explicit `--model`
+  slugs are preserved; omitted models and tier aliases (`flash`, `flash_lite`, `pro`, `inherit`) use T3's
+  `antigravity-default`.
+- Tasks resolve their project from `agent_permissions.workspace_uris` or `../config/projects/<projectId>.json`.
+  Every T3 scheduled task requires a project, so workspace-less automations (and their historical runs) stay unresolved
+  until mapped with `--map <sidecar-id>=PATH`, `--map <projectId>=PATH`, or `--map automations=PATH`. Re-runs skip
+  existing task IDs.
+
 ### CLI inactivity
 
 For any provider, add `--cli-settle-hours 0 --cli-archive-months 3` to settle even fresh CLI
@@ -102,7 +122,7 @@ Use repeatable mappings for ambiguous clones or renamed folders.
 ```sh
 node src/cli.js codex --map "https://github.com/example/repo.git=$HOME/src/repo" --list
 node src/cli.js claude --map "/old/location=$HOME/src/repo" --list
-node src/cli.js antigravity --map "outside-of-project=$HOME/src/repo" --list
+node src/cli.js antigravity --map "outside-of-project=$HOME/src/repo" --map "automations=$HOME/src/automations" --list
 ```
 
 ## Data and recovery
@@ -111,7 +131,7 @@ node src/cli.js antigravity --map "outside-of-project=$HOME/src/repo" --list
 | --- | --- | --- |
 | Codex | `CODEX_HOME` or `~/.codex` | `state_5.sqlite`, `thread_history_1.sqlite`, optional `session_index.jsonl` |
 | Claude Code | `CLAUDE_CONFIG_DIR` or `~/.claude` | `projects/*/*.jsonl` |
-| Antigravity | `ANTIGRAVITY_HOME` or `~/.gemini/antigravity` | `conversation_summaries.db`, `brain/*/.system_generated/logs/transcript_full.jsonl` (or `transcript.jsonl`), optional `annotations/*.pbtxt` |
+| Antigravity | `ANTIGRAVITY_HOME` or `~/.gemini/antigravity` | `conversation_summaries.db`, `brain/*/.system_generated/logs/transcript_full.jsonl` (or `transcript.jsonl`), optional `annotations/*.pbtxt` and `../config/{config.json,projects/*.json,sidecars/*/sidecar.json}` |
 | T3 Code | `T3CODE_HOME` or `~/.t3` | `userdata/statev2.sqlite` |
 
 Override the input with `--source-home DIR` and the destination with `--t3-home DIR`.

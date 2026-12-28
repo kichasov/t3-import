@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
-import { existsSync, readFileSync, statSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { jsonRows, requireSource, UnreadableSession } from './source.js'
 
@@ -9,6 +9,10 @@ const TRAILING_METADATA = /(?:(?:^|\n)[ \t]*<(ADDITIONAL_METADATA|USER_SETTINGS_
 // The tokens of protobuf text format: a field name, a string, a brace, or a scalar.
 const PB_TOKEN = /(\w+)\s*:|"((?:\\.|[^"\\])*)"|([{}])|([^\s{}":]+)/g
 const PB_ESCAPE = /((?:\\[0-7]{3})+)|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})|\\(.)/g
+// T3 Code's Antigravity adapter resolves this sentinel to the active default chat model.
+const DEFAULT_TASK_MODEL = 'antigravity-default'
+const TASK_MODEL_ALIASES = new Set(['flash', 'flash_lite', 'pro', 'inherit'])
+const DOW_NAMES = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 }
 
 function parseTime(value) {
   // SQLite dates without an offset are in UTC, while Date.parse reads them as local time.
@@ -44,19 +48,25 @@ function readAnnotation(path) {
   }
 }
 
+function fileUriPath(uri) {
+  if (typeof uri !== 'string' || !/^file:/i.test(uri)) return undefined
+  try { return resolve(fileURLToPath(uri.replace(/^file:\/\/\/([a-zA-Z])%3[aA]\//i, 'file:///$1:/'))) }
+  catch { return undefined }
+}
+
+function firstFileUriPath(uris) {
+  if (!Array.isArray(uris)) return undefined
+  for (const uri of uris) {
+    const path = fileUriPath(uri)
+    if (path) return path
+  }
+  return undefined
+}
+
 function workspaceCwd(urisJson) {
   if (!urisJson) return undefined
-  try {
-    const uris = JSON.parse(urisJson)
-    if (!Array.isArray(uris)) return undefined
-    for (const uri of uris) {
-      if (typeof uri === 'string' && /^file:/i.test(uri)) {
-        try { return resolve(fileURLToPath(uri.replace(/^file:\/\/\/([a-zA-Z])%3[aA]\//i, 'file:///$1:/'))) }
-        catch {}
-      }
-    }
-  } catch {}
-  return undefined
+  try { return firstFileUriPath(JSON.parse(urisJson)) }
+  catch { return undefined }
 }
 
 function userText(row) {
@@ -126,10 +136,309 @@ function findAnnotation(dirs, id) {
   return path ? readAnnotation(path) : { archivedAt: null }
 }
 
+const nonEmpty = value => typeof value === 'string' && value.trim() ? value : undefined
+const pad2 = n => String(n).padStart(2, '0')
+
+function tzParts(timeZone, ms) {
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone, hourCycle: 'h23',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit'
+  })
+  const parts = Object.fromEntries(fmt.formatToParts(new Date(ms)).map(p => [p.type, p.value]))
+  return {
+    year: Number(parts.year), month: Number(parts.month), day: Number(parts.day),
+    hour: Number(parts.hour) % 24, minute: Number(parts.minute), second: Number(parts.second)
+  }
+}
+
+function tzOffsetMinutes(timeZone, ms) {
+  const p = tzParts(timeZone, ms)
+  const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second)
+  return Math.round((asUtc - Math.floor(ms / 1000) * 1000) / 60000)
+}
+
+function convertFixedTime(hour, minute, weekdays, cronTz, targetTz, now) {
+  if (!cronTz || cronTz === targetTz) {
+    return { type: 'fixed_time', timeOfDay: `${pad2(hour)}:${pad2(minute)}`, ...(weekdays ? { weekdays } : {}) }
+  }
+  const delta = tzOffsetMinutes(targetTz, now) - tzOffsetMinutes(cronTz, now)
+  const total = hour * 60 + minute + delta
+  const dayShift = Math.floor(total / 1440)
+  const wrapped = ((total % 1440) + 1440) % 1440
+  const localHour = Math.floor(wrapped / 60)
+  const localMinute = wrapped % 60
+  const shifted = weekdays
+    ? [...new Set(weekdays.map(d => ((d + dayShift) % 7 + 7) % 7))].sort((a, b) => a - b)
+    : undefined
+  return {
+    type: 'fixed_time',
+    timeOfDay: `${pad2(localHour)}:${pad2(localMinute)}`,
+    ...(shifted ? { weekdays: shifted } : {})
+  }
+}
+
+function parseEveryDuration(raw) {
+  const m = raw.trim().match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/)
+  if (!m || (!m[1] && !m[2] && !m[3])) return null
+  const ms = (Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0)) * 1000
+  return Number.isSafeInteger(ms) && ms >= 60000 ? ms : null
+}
+
+function parseDowToken(raw) {
+  const key = raw.toLowerCase()
+  if (key in DOW_NAMES) return DOW_NAMES[key]
+  if (/^[0-7]$/.test(key)) return Number(key)
+  return null
+}
+
+function parseDowField(field) {
+  if (field === '*') return undefined
+  const days = new Set()
+  for (const part of field.split(',')) {
+    if (!part) return null
+    const pieces = part.split('/')
+    if (pieces.length > 2) return null
+    const step = pieces.length === 2 ? (/^\d+$/.test(pieces[1]) ? Number(pieces[1]) : 0) : 1
+    if (!Number.isSafeInteger(step) || step < 1 || step > 7) return null
+    const base = pieces[0]
+    if (base === '*') {
+      for (let d = 0; d <= 6; d += step) days.add(d)
+      continue
+    }
+    const range = base.split('-')
+    if (range.length > 2) return null
+    const startRaw = parseDowToken(range[0])
+    if (startRaw == null) return null
+    if (range.length === 1) {
+      if (pieces.length === 2) {
+        for (let d = startRaw % 7; d <= 6; d += step) days.add(d)
+      } else days.add(startRaw % 7)
+      continue
+    }
+    const endRaw = parseDowToken(range[1])
+    if (endRaw == null) return null
+    const start = startRaw === 7 ? 0 : startRaw
+    const end = endRaw === 7 && startRaw !== 7 && start <= 6 ? 7 : endRaw % 7
+    const limit = end < start ? end + 7 : end
+    for (let d = start; d <= limit; d += step) days.add(d % 7)
+  }
+  if (!days.size) return null
+  const sorted = [...days].sort((a, b) => a - b)
+  return sorted.length === 7 ? undefined : sorted
+}
+
+export function parseAntigravitySchedule(spec, { now = Date.now(), timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone } = {}) {
+  if (typeof spec !== 'string') return null
+  let expr = spec.trim()
+  if (!expr) return null
+  let cronTz
+  const tzMatch = expr.match(/^(?:CRON_)?TZ=(\S+)\s+([\s\S]+)$/)
+  if (tzMatch) {
+    cronTz = tzMatch[1]
+    expr = tzMatch[2].trim()
+    try { new Intl.DateTimeFormat('en-US', { timeZone: cronTz }) }
+    catch { return null }
+  }
+  if (expr.startsWith('@')) {
+    const lower = expr.toLowerCase()
+    if (lower === '@hourly') return { type: 'interval', everyMs: 3600000 }
+    if (lower === '@daily' || lower === '@midnight') return convertFixedTime(0, 0, undefined, cronTz, timeZone, now)
+    if (lower === '@weekly') return convertFixedTime(0, 0, [0], cronTz, timeZone, now)
+    const everyMatch = expr.match(/^@every\s+(.+)$/i)
+    if (everyMatch) {
+      const everyMs = parseEveryDuration(everyMatch[1])
+      return everyMs != null ? { type: 'interval', everyMs } : null
+    }
+    return null
+  }
+  const fields = expr.split(/\s+/)
+  if (fields.length !== 5) return null
+  const [minField, hourField, domField, monField, dowField] = fields
+  if (domField !== '*' || monField !== '*') return null
+  const singleMin = /^\d+$/.test(minField) ? Number(minField) : null
+  const singleHour = /^\d+$/.test(hourField) ? Number(hourField) : null
+  if (dowField === '*') {
+    if (minField === '*' && hourField === '*') return { type: 'interval', everyMs: 60000 }
+    const minStep = minField.match(/^\*\/(\d+)$/)
+    if (minStep && hourField === '*') {
+      const n = Number(minStep[1])
+      return n >= 1 && n <= 59 && 60 % n === 0 ? { type: 'interval', everyMs: n * 60000 } : null
+    }
+    if (singleMin != null && singleMin <= 59) {
+      if (hourField === '*') return { type: 'interval', everyMs: 3600000 }
+      const hourStep = hourField.match(/^\*\/(\d+)$/)
+      if (hourStep) {
+        const n = Number(hourStep[1])
+        return n >= 1 && n <= 23 && 24 % n === 0 ? { type: 'interval', everyMs: n * 3600000 } : null
+      }
+    }
+  }
+  if (singleMin == null || singleMin > 59 || singleHour == null || singleHour > 23) return null
+  const weekdays = parseDowField(dowField)
+  if (weekdays === null) return null
+  return convertFixedTime(singleHour, singleMin, weekdays, cronTz, timeZone, now)
+}
+
+function parseScheduleArgs(args) {
+  if (!Array.isArray(args) || args.length < 2 || !args.every(a => typeof a === 'string')) return { error: 'invalid args' }
+  let i = 1
+  let threadMode = 'new_thread'
+  if (args[i] === '--reuse-conversation') {
+    threadMode = 'continue'
+    i++
+  }
+  if (args[i] !== 'agentapi' || args[i + 1] !== 'new-conversation') return { error: 'unsupported command' }
+  i += 2
+  let model = DEFAULT_TASK_MODEL
+  let prompt
+  const dashDash = args.indexOf('--', i)
+  const flagEnd = dashDash === -1 ? args.length : dashDash
+  for (let j = i; j < flagEnd; j++) {
+    const token = args[j]
+    if (token.startsWith('--model=')) {
+      const value = token.slice('--model='.length).trim()
+      if (!value) return { error: 'unsupported flags' }
+      model = TASK_MODEL_ALIASES.has(value.toLowerCase()) ? DEFAULT_TASK_MODEL : value
+    } else if (token === '--model') {
+      if (j + 1 >= flagEnd) return { error: 'unsupported flags' }
+      const value = args[++j].trim()
+      if (!value) return { error: 'unsupported flags' }
+      model = TASK_MODEL_ALIASES.has(value.toLowerCase()) ? DEFAULT_TASK_MODEL : value
+    } else if (dashDash === -1 && !token.startsWith('-') && prompt === undefined) {
+      prompt = token
+    } else {
+      return { error: 'unsupported flags' }
+    }
+  }
+  if (dashDash !== -1) {
+    const rest = args.slice(dashDash + 1)
+    if (rest.length > 0) prompt = rest.join(' ')
+  }
+  if (!nonEmpty(prompt)) return { error: 'missing prompt' }
+  return { scheduleSpec: args[0], threadMode, model, prompt: prompt.trim() }
+}
+
+function readJsonFile(path, label) {
+  try { return JSON.parse(readFileSync(path, 'utf8')) }
+  catch (error) {
+    console.error(`Skipping malformed ${label}:`, path, error.message)
+    return null
+  }
+}
+
+const isDirectory = path => statSync(path, { throwIfNoEntry: false })?.isDirectory() === true
+const isFile = path => statSync(path, { throwIfNoEntry: false })?.isFile() === true
+
+function readAntigravityConfig(home) {
+  const resolvedHome = resolve(home)
+  const parentDir = dirname(resolvedHome)
+  const homeBase = basename(resolvedHome)
+  const configDir = join(parentDir, 'config')
+  const projects = new Map()
+  const sidecarProjects = new Map()
+  const sidecarConfig = new Map()
+  const scheduledSidecarIds = new Set()
+  const tasks = []
+  // Avoid leaking live sibling ../config into a renamed backup copy beside an active antigravity dir.
+  if (homeBase !== 'antigravity' && homeBase !== 'antigravity-cli' && isDirectory(join(parentDir, 'antigravity'))) {
+    return { projects, scheduledSidecarIds, tasks }
+  }
+  if (!isDirectory(configDir)) return { projects, scheduledSidecarIds, tasks }
+
+  const configPath = join(configDir, 'config.json')
+  if (isFile(configPath)) {
+    const cfg = readJsonFile(configPath, 'Antigravity config.json')
+    if (cfg && typeof cfg.sidecars === 'object' && cfg.sidecars) {
+      for (const [id, entry] of Object.entries(cfg.sidecars)) {
+        if (entry && typeof entry === 'object') {
+          sidecarConfig.set(id, {
+            enabled: entry.enabled === true,
+            projectId: nonEmpty(entry.projectId)
+          })
+        }
+      }
+    }
+  }
+
+  const projectsDir = join(configDir, 'projects')
+  if (isDirectory(projectsDir)) {
+    const projectEntries = readdirSync(projectsDir, { withFileTypes: true })
+      .filter(e => e.isFile() && e.name.endsWith('.json'))
+      .sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of projectEntries) {
+      const data = readJsonFile(join(projectsDir, entry.name), 'Antigravity project config')
+      const id = nonEmpty(data?.id)
+      if (!id) continue
+      const resources = Array.isArray(data.projectResources?.resources) ? data.projectResources.resources : []
+      const cwd = firstFileUriPath(resources.map(r => r?.folderUri))
+      const sidecarId = nonEmpty(data.sidecar?.sidecarId)
+      projects.set(id, { cwd, sidecarId })
+      if (sidecarId && !sidecarProjects.has(sidecarId)) sidecarProjects.set(sidecarId, id)
+    }
+  }
+  for (const [sidecarId, entry] of sidecarConfig) {
+    if (!entry.projectId) continue
+    const existing = projects.get(entry.projectId)
+    if (!existing) projects.set(entry.projectId, { cwd: undefined, sidecarId })
+    else if (!existing.sidecarId) existing.sidecarId = sidecarId
+  }
+
+  const sidecarsDir = join(configDir, 'sidecars')
+  if (isDirectory(sidecarsDir)) {
+    const entries = readdirSync(sidecarsDir, { withFileTypes: true })
+      .filter(e => e.isDirectory())
+      .sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      const sidecarId = entry.name
+      const specPath = join(sidecarsDir, sidecarId, 'sidecar.json')
+      if (!isFile(specPath)) continue
+      const spec = readJsonFile(specPath, 'Antigravity sidecar.json')
+      if (!spec || spec.builtin !== 'schedule') continue
+      scheduledSidecarIds.add(sidecarId)
+      const parsedArgs = parseScheduleArgs(spec.args)
+      if (parsedArgs.error) {
+        console.error(`Skipping Antigravity scheduled task (${parsedArgs.error}):`, sidecarId)
+        continue
+      }
+      const schedule = parseAntigravitySchedule(parsedArgs.scheduleSpec)
+      if (!schedule) {
+        console.error('Skipping Antigravity scheduled task (unsupported schedule):', sidecarId, parsedArgs.scheduleSpec)
+        continue
+      }
+      const cfg = sidecarConfig.get(sidecarId)
+      const projectId = cfg?.projectId ?? sidecarProjects.get(sidecarId)
+      const cwd = firstFileUriPath(spec.agent_permissions?.workspace_uris) ?? projects.get(projectId)?.cwd
+      const mapKeys = [...new Set([sidecarId, projectId, ...(cwd ? [] : ['automations'])].filter(Boolean))]
+      const stat = statSync(specPath)
+      const updated = Math.floor(stat.mtimeMs)
+      const created = Math.min(updated, Math.floor(stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.mtimeMs))
+      tasks.push({
+        id: 'antigravity-schedule:' + sidecarId,
+        sidecarId,
+        provider: 'antigravity',
+        title: nonEmpty(spec.display_name) || sidecarId,
+        prompt: parsedArgs.prompt,
+        enabled: cfg?.enabled === true,
+        schedule,
+        threadMode: parsedArgs.threadMode,
+        model: parsedArgs.model,
+        cwd,
+        mapKey: cwd ? undefined : sidecarId,
+        mapKeys,
+        created,
+        updated
+      })
+    }
+  }
+  return { projects, scheduledSidecarIds, tasks }
+}
+
 export async function antigravity(home, run) {
   const db = new DatabaseSync(requireSource(join(home, 'conversation_summaries.db'),
     ', for example --source-home ~/.gemini/antigravity-cli for the CLI'), { readOnly: true })
   try {
+    const { projects: projectConfigs, scheduledSidecarIds, tasks } = readAntigravityConfig(home)
     const archivedIds = new Set()
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversations_fts'").get()) {
       try {
@@ -144,7 +453,6 @@ export async function antigravity(home, run) {
     const appDataCol = cols.has('app_data_dir') ? 'app_data_dir' : "'' AS app_data_dir"
     // Antigravity's own list hides these rows, such as side questions, even when they have no parent.
     const topLevel = cols.has('non_top_level') ? 'AND non_top_level = 0' : ''
-    const nonEmpty = value => typeof value === 'string' && value.trim() ? value : undefined
     const rows = db.prepare(`
       SELECT conversation_id, title, last_modified_time, workspace_uris, source, project_id, ${appDataCol}
       FROM conversation_summaries
@@ -157,12 +465,19 @@ export async function antigravity(home, run) {
       const ann = findAnnotation(dirs, id)
       const updated = parseTime(row.last_modified_time)
       const isArchived = ann.archived ?? archivedIds.has(id)
-      const cwd = workspaceCwd(row.workspace_uris)
+      const proj = row.project_id ? projectConfigs.get(row.project_id) : undefined
+      const cwd = workspaceCwd(row.workspace_uris) ?? proj?.cwd
+      const sidecarId = proj?.sidecarId
+      const isScheduledSidecar = Boolean(sidecarId && scheduledSidecarIds.has(sidecarId))
+      const mapKeys = cwd
+        ? undefined
+        : [...new Set([row.project_id, sidecarId, ...(isScheduledSidecar ? ['automations'] : [])].filter(Boolean))]
       sessions.push({
         id,
         provider: 'antigravity',
         cwd,
-        mapKey: cwd ? undefined : (row.project_id || undefined),
+        mapKey: cwd ? undefined : (sidecarId || row.project_id || undefined),
+        mapKeys: mapKeys?.length ? mapKeys : undefined,
         cli: row.source === 'CORTEX_TRAJECTORY_SOURCE_CLI',
         title: nonEmpty(ann.title) || nonEmpty(row.title),
         created: updated,
@@ -185,6 +500,6 @@ export async function antigravity(home, run) {
         }
       })
     }
-    return await run(sessions)
+    return await run(sessions, tasks)
   } finally { db.close() }
 }
