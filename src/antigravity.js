@@ -15,6 +15,8 @@ const TASK_MODEL_ALIASES = new Set(['flash', 'flash_lite', 'pro', 'inherit'])
 // T3 Code stores the next run as a date with a four-digit year.
 const MAX_RUN_TIME = Date.UTC(9999, 11, 31)
 const DAY_MS = 86400000
+// The directory names of live profiles. They share the sibling config directory.
+const PROFILE_NAMES = ['antigravity', 'antigravity-cli', 'antigravity-ide']
 const DOW_NAMES = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 }
 
 function parseTime(value) {
@@ -64,6 +66,12 @@ function firstFileUriPath(uris) {
     if (path) return path
   }
   return undefined
+}
+
+/** Returns the distinct folders of a URI list. A URI that names no local folder stands for itself. */
+function distinctFolders(uris) {
+  if (!Array.isArray(uris)) return []
+  return [...new Set(uris.filter(nonEmpty).map(uri => fileUriPath(uri) ?? uri))]
 }
 
 function workspaceCwd(urisJson) {
@@ -364,18 +372,35 @@ const isFile = path => statSync(path, { throwIfNoEntry: false })?.isFile() === t
 function readAntigravityConfig(home) {
   const resolvedHome = resolve(home)
   const parentDir = dirname(resolvedHome)
-  const homeBase = basename(resolvedHome)
   const configDir = join(parentDir, 'config')
   const projects = new Map()
+  const projectSidecars = new Map()
   const sidecarProjects = new Map()
   const sidecarConfig = new Map()
   const scheduledSidecarIds = new Set()
   const tasks = []
-  // Avoid leaking live sibling ../config into a renamed backup copy beside an active antigravity dir.
-  if (homeBase !== 'antigravity' && homeBase !== 'antigravity-cli' && isDirectory(join(parentDir, 'antigravity'))) {
-    return { projects, scheduledSidecarIds, tasks }
+  const conversationWorkspace = projectId => {
+    const cwd = projects.get(projectId)?.cwd
+    const sidecars = [...projectSidecars.get(projectId) ?? []]
+    const scheduled = sidecars.filter(id => scheduledSidecarIds.has(id))
+    // A conversation records only its project, so the ID of a sidecar stands for it only when no other one competes.
+    const candidates = scheduled.length ? scheduled : sidecars
+    const mapKeys = [candidates.length === 1 && candidates[0], projectId, !cwd && scheduled.length && 'automations']
+    return { cwd, mapKeys: mapKeys.filter(Boolean) }
   }
-  if (!isDirectory(configDir)) return { projects, scheduledSidecarIds, tasks }
+  const config = { conversationWorkspace, tasks }
+  if (!isDirectory(configDir)) return config
+  // The config belongs to the live profile, not to a renamed copy beside it.
+  if (!PROFILE_NAMES.includes(basename(resolvedHome))) {
+    console.error(`Skipping scheduled automations and project folders in ${configDir}: ${basename(resolvedHome)} is not `
+      + `the directory name of a live Antigravity profile (${PROFILE_NAMES.join(', ')}). `
+      + 'To import them, pass --source-home with a profile of that name.')
+    return config
+  }
+  const linkSidecar = (projectId, sidecarId) => {
+    if (!projectSidecars.has(projectId)) projectSidecars.set(projectId, new Set())
+    projectSidecars.get(projectId).add(sidecarId)
+  }
 
   const configPath = join(configDir, 'config.json')
   if (isFile(configPath)) {
@@ -402,17 +427,16 @@ function readAntigravityConfig(home) {
       const id = nonEmpty(data?.id)
       if (!id) continue
       const resources = Array.isArray(data.projectResources?.resources) ? data.projectResources.resources : []
-      const cwd = firstFileUriPath(resources.map(r => r?.folderUri))
+      const cwd = firstFileUriPath(resources.flatMap(r => [r?.folderUri, r?.gitFolder?.folderUri]))
       const sidecarId = nonEmpty(data.sidecar?.sidecarId)
-      projects.set(id, { cwd, sidecarId })
-      if (sidecarId && !sidecarProjects.has(sidecarId)) sidecarProjects.set(sidecarId, id)
+      projects.set(id, { cwd })
+      if (!sidecarId) continue
+      linkSidecar(id, sidecarId)
+      if (!sidecarProjects.has(sidecarId)) sidecarProjects.set(sidecarId, id)
     }
   }
   for (const [sidecarId, entry] of sidecarConfig) {
-    if (!entry.projectId) continue
-    const existing = projects.get(entry.projectId)
-    if (!existing) projects.set(entry.projectId, { cwd: undefined, sidecarId })
-    else if (!existing.sidecarId) existing.sidecarId = sidecarId
+    if (entry.projectId) linkSidecar(entry.projectId, sidecarId)
   }
 
   const sidecarsDir = join(configDir, 'sidecars')
@@ -439,8 +463,10 @@ function readAntigravityConfig(home) {
       }
       const cfg = sidecarConfig.get(sidecarId)
       const projectId = cfg?.projectId ?? sidecarProjects.get(sidecarId)
-      const cwd = firstFileUriPath(spec.agent_permissions?.workspace_uris) ?? projects.get(projectId)?.cwd
-      const mapKeys = [...new Set([sidecarId, projectId, ...(cwd ? [] : ['automations'])].filter(Boolean))]
+      // Workspaces of the automation itself are never replaced by the folder of its project, even when none is local.
+      const uris = spec.agent_permissions?.workspace_uris
+      const folders = distinctFolders(uris)
+      const cwd = folders.length ? firstFileUriPath(uris) : projects.get(projectId)?.cwd
       const stat = statSync(specPath)
       const updated = Math.floor(stat.mtimeMs)
       const created = Math.min(updated, Math.floor(stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.mtimeMs))
@@ -456,21 +482,21 @@ function readAntigravityConfig(home) {
         threadMode: parsedArgs.threadMode,
         model: parsedArgs.model,
         cwd,
-        mapKey: cwd ? undefined : sidecarId,
-        mapKeys,
+        folders,
+        mapKeys: [sidecarId, projectId, !cwd && 'automations'].filter(Boolean),
         created,
         updated
       })
     }
   }
-  return { projects, scheduledSidecarIds, tasks }
+  return config
 }
 
 export async function antigravity(home, run) {
   const db = new DatabaseSync(requireSource(join(home, 'conversation_summaries.db'),
     ', for example --source-home ~/.gemini/antigravity-cli for the CLI'), { readOnly: true })
   try {
-    const { projects: projectConfigs, scheduledSidecarIds, tasks } = readAntigravityConfig(home)
+    const { conversationWorkspace, tasks } = readAntigravityConfig(home)
     const archivedIds = new Set()
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversations_fts'").get()) {
       try {
@@ -497,19 +523,11 @@ export async function antigravity(home, run) {
       const ann = findAnnotation(dirs, id)
       const updated = parseTime(row.last_modified_time)
       const isArchived = ann.archived ?? archivedIds.has(id)
-      const proj = row.project_id ? projectConfigs.get(row.project_id) : undefined
-      const cwd = workspaceCwd(row.workspace_uris) ?? proj?.cwd
-      const sidecarId = proj?.sidecarId
-      const isScheduledSidecar = Boolean(sidecarId && scheduledSidecarIds.has(sidecarId))
-      const mapKeys = cwd
-        ? undefined
-        : [...new Set([row.project_id, sidecarId, ...(isScheduledSidecar ? ['automations'] : [])].filter(Boolean))]
+      const ownCwd = workspaceCwd(row.workspace_uris)
       sessions.push({
         id,
         provider: 'antigravity',
-        cwd,
-        mapKey: cwd ? undefined : (sidecarId || row.project_id || undefined),
-        mapKeys: mapKeys?.length ? mapKeys : undefined,
+        ...(ownCwd ? { cwd: ownCwd } : conversationWorkspace(row.project_id)),
         cli: row.source === 'CORTEX_TRAJECTORY_SOURCE_CLI',
         title: nonEmpty(ann.title) || nonEmpty(row.title),
         created: updated,

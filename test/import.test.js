@@ -507,7 +507,7 @@ test('Antigravity reads archive state, archival timestamps, and title overrides 
   assert.equal(byId.get('active-side').archived, null)
   assert.equal(byId.get('active-side').title, 'Real Title')
   assert.equal(byId.get('active-side').cwd, undefined)
-  assert.equal(byId.get('active-side').mapKey, 'outside-of-project')
+  assert.deepEqual(byId.get('active-side').mapKeys, ['outside-of-project'])
   assert.equal(byId.get('unicode-escapes').title, 'Привет 🚀 🚀 🚀')
 })
 
@@ -953,12 +953,12 @@ test('an unresolved workspace names the session and the --map that resolves it',
   const gone = '/gone/.codex/worktrees/1/repo'
   await migrate([
     { ...session, id: 'by-path', cwd: gone },
-    { ...session, id: 'by-project', cwd: undefined, mapKey: 'outside-of-project' },
+    { ...session, id: 'by-project', cwd: undefined, mapKeys: ['outside-of-project'] },
     { ...session, id: 'by-nothing', cwd: undefined }
   ], { home })
   assert.deepEqual(stderr, [
     `Unresolved workspace: ${gone} (session by-path). To import it, add --map "${gone}=PATH"`,
-    'Unresolved workspace: project outside-of-project (session by-project). To import it, add --map "outside-of-project=PATH"',
+    'Unresolved workspace: outside-of-project (session by-project). To import it, add --map "outside-of-project=PATH"',
     'Unresolved workspace: none recorded (session by-nothing)'
   ])
 })
@@ -1264,13 +1264,13 @@ test('Antigravity imports scheduled automations with mapping, disabled default, 
     'Skipping Antigravity scheduled task (unsupported flags): bad-flags',
     'Skipping Antigravity scheduled task (unsupported command): custom-gate',
     'Skipping Antigravity scheduled task (unsupported schedule): monthly-unsupported 0 9 1 * *',
-    'Unresolved workspace: project daily-apm (session apm-run-1). To import it, add --map "daily-apm=PATH"',
-    'Unresolved workspace: project paused-job (session paused-run-1). To import it, add --map "paused-job=PATH"',
-    'Unresolved workspace: project config-only-link (session config-only-run-1). To import it, add --map "config-only-link=PATH"',
-    'Unresolved workspace: project daemon-ignored (session daemon-run-1). To import it, add --map "daemon-ignored=PATH"',
-    'Unresolved scheduled task workspace: config-only-link. To import it, add --map "config-only-link=PATH" or --map "automations=PATH"',
-    'Unresolved scheduled task workspace: daily-apm. To import it, add --map "daily-apm=PATH" or --map "automations=PATH"',
-    'Unresolved scheduled task workspace: paused-job. To import it, add --map "paused-job=PATH" or --map "automations=PATH"',
+    'Unresolved workspace: daily-apm (session apm-run-1). To import it, add --map "daily-apm=PATH" or --map "automations=PATH"',
+    'Unresolved workspace: paused-job (session paused-run-1). To import it, add --map "paused-job=PATH" or --map "automations=PATH"',
+    'Unresolved workspace: config-only-link (session config-only-run-1). To import it, add --map "config-only-link=PATH" or --map "automations=PATH"',
+    'Unresolved workspace: daemon-ignored (session daemon-run-1). To import it, add --map "daemon-ignored=PATH"',
+    'Unresolved workspace of scheduled task config-only-link: no local folder recorded. To import it, add --map "config-only-link=PATH" or --map "automations=PATH"',
+    'Unresolved workspace of scheduled task daily-apm: no local folder recorded. To import it, add --map "daily-apm=PATH" or --map "automations=PATH"',
+    'Unresolved workspace of scheduled task paused-job: no local folder recorded. To import it, add --map "paused-job=PATH" or --map "automations=PATH"',
     'Scheduled task repo-check: T3 Code keeps only the 2-hour period of "0 */2 * * *" and counts it from the import or from the moment you enable the task, not from the clock.'
   ])
 
@@ -1287,7 +1287,7 @@ test('Antigravity imports scheduled automations with mapping, disabled default, 
     'Skipping Antigravity scheduled task (unsupported flags): bad-flags',
     'Skipping Antigravity scheduled task (unsupported command): custom-gate',
     'Skipping Antigravity scheduled task (unsupported schedule): monthly-unsupported 0 9 1 * *',
-    'Unresolved workspace: project daemon-ignored (session daemon-run-1). To import it, add --map "daemon-ignored=PATH"',
+    'Unresolved workspace: daemon-ignored (session daemon-run-1). To import it, add --map "daemon-ignored=PATH"',
     'Scheduled task paused-job: T3 Code keeps only the 1-hour period of "@hourly" and counts it from the import or from the moment you enable the task, not from the clock.',
     'Scheduled task repo-check: T3 Code keeps only the 2-hour period of "0 */2 * * *" and counts it from the import or from the moment you enable the task, not from the clock.',
     'Backup: ' + applied.snapshot
@@ -1376,6 +1376,184 @@ test('Antigravity imports scheduled automations with mapping, disabled default, 
   assert.equal(enabledRows.get('antigravity-schedule:paused-job').next_run_at, null)
 })
 
+/** Imports an automation source built by `files` with tasks enabled, and returns what the target then holds. */
+async function importAutomations(t, files, maps = () => ({}), options = {}) {
+  const { home, db } = fixture(t)
+  const at = name => join(home, name)
+  for (const dir of ['own', 'project', 'mapped', 'other']) mkdirSync(at(dir))
+  const uri = name => pathToFileURL(at(name)).href
+  const source = automationSource(home, files({ at, uri }))
+  const stderr = []
+  const log = t.mock.method(console, 'error', (...args) => stderr.push(args.join(' ').replaceAll(home + '/', '')))
+  const { totals } = await antigravity(source, (rows, tasks) => migrate(rows, {
+    home, apply: true, enableTasks: true, maps: new Map(Object.entries(maps(at))), ...options
+  }, tasks))
+  log.mock.restore()
+  const root = ', (SELECT workspace_root FROM projection_projects p WHERE p.project_id = x.project_id) AS root'
+  const rows = table => db.prepare(`SELECT *${root} FROM ${table} x`).all()
+    .map(row => ({ ...row, root: row.root.slice(home.length + 1) }))
+  return {
+    tasks: Object.fromEntries(rows('scheduled_tasks').map(row => [row.task_id.replace('antigravity-schedule:', ''), row])),
+    threads: Object.fromEntries(rows('projection_threads').map(row => [row.thread_id, row.root])),
+    totals, home, stderr: stderr.filter(line => !line.startsWith('Backup:'))
+  }
+}
+
+const folder = uri => ({ projectResources: { resources: [{ folderUri: uri }] } })
+const run = { id: 'run', projectId: 'p1' }
+const oneJob = project => ({
+  config: { job: { projectId: 'p1' } }, projects: { p1: project }, sidecars: { job: scheduleSidecar() }, conversations: [run]
+})
+const twoJobs = project => ({
+  config: { joba: { projectId: 'p1' }, jobb: { projectId: 'p1' } }, projects: { p1: project },
+  sidecars: { joba: scheduleSidecar(), jobb: scheduleSidecar() }, conversations: [run]
+})
+
+for (const [name, files, maps, expected] of [
+  ['the project folder is the default', ({ uri }) => oneJob(folder(uri('project'))), {},
+    { job: 'project', run: 'project' }],
+  ['a project ID wins over the project folder', ({ uri }) => oneJob(folder(uri('project'))), { p1: 'mapped' },
+    { job: 'mapped', run: 'mapped' }],
+  ['a sidecar ID wins over the project folder and the project ID', ({ uri }) => oneJob(folder(uri('project'))),
+    { p1: 'other', job: 'mapped' }, { job: 'mapped', run: 'mapped' }],
+  ['a project ID wins over "automations"', () => oneJob({}), { automations: 'other', p1: 'mapped' },
+    { job: 'mapped', run: 'mapped' }],
+  ['"automations" leaves a known project folder alone', ({ uri }) => oneJob(folder(uri('project'))),
+    { automations: 'mapped' }, { job: 'project', run: 'project' }],
+  ['a deleted project folder can be mapped by project ID', ({ uri }) => oneJob(folder(uri('gone'))), { p1: 'mapped' },
+    { job: 'mapped', run: 'mapped' }],
+  ['the workspace URI of a conversation wins over an ID', ({ uri }) => ({
+    ...oneJob({}), conversations: [{ ...run, uris: JSON.stringify([uri('own')]) }]
+  }), { p1: 'mapped' }, { job: 'mapped', run: 'own' }],
+  ['a conversation outside automations follows its project folder', ({ uri }) => ({
+    projects: { p1: folder(uri('project')) }, conversations: [run]
+  }), {}, { run: 'project' }],
+  ['the sidecar IDs of two schedules do not place their shared conversations', () => twoJobs({}),
+    { joba: 'mapped', jobb: 'other' }, { joba: 'mapped', jobb: 'other' }],
+  ['the project ID places the conversations of two schedules', () => twoJobs({}), { joba: 'other', p1: 'mapped' },
+    { joba: 'other', jobb: 'mapped', run: 'mapped' }],
+  ['"automations" places the conversations of two schedules', () => twoJobs({}), { automations: 'mapped' },
+    { joba: 'mapped', jobb: 'mapped', run: 'mapped' }],
+  ['a schedule beside a daemon stands for the conversations', () => ({
+    ...twoJobs({}), sidecars: { joba: { builtin: 'daemon' }, jobb: scheduleSidecar() }
+  }), { jobb: 'mapped' }, { jobb: 'mapped', run: 'mapped' }],
+  ['a schedule linked in config.json counts beside another sidecar in the project file', () => oneJob({
+    sidecar: { sidecarId: 'old' }
+  }), { automations: 'mapped' }, { job: 'mapped', run: 'mapped' }],
+  ['a project file alone links a schedule', ({ uri }) => ({
+    ...oneJob({ ...folder(uri('project')), sidecar: { sidecarId: 'job' } }), config: {}
+  }), {}, { job: 'project', run: 'project' }],
+  ['a gitFolder after a remote resource is the project folder', ({ uri }) => oneJob({
+    projectResources: { resources: [{ remoteResource: {} }, { gitFolder: { folderUri: uri('project') } }] }
+  }), {}, { job: 'project', run: 'project' }]
+]) {
+  test('Antigravity workspaces: ' + name, async t => {
+    const byName = at => Object.fromEntries(Object.entries(maps).map(([key, dir]) => [key, at(dir)]))
+    const { tasks, threads } = await importAutomations(t, files, byName)
+    const roots = Object.fromEntries(Object.entries(tasks).map(([id, task]) => [id, task.root]))
+    assert.deepEqual({ ...roots, ...threads }, expected)
+  })
+}
+
+test('every --map key offered for an unresolved automation or conversation resolves it', async t => {
+  const { stderr } = await importAutomations(t, () => ({
+    ...twoJobs({}), conversations: [run, { id: 'plain', projectId: 'outside-of-project' }]
+  }))
+  assert.deepEqual(stderr, [
+    'Unresolved workspace: outside-of-project (session plain). To import it, add --map "outside-of-project=PATH"',
+    'Unresolved workspace: p1 (session run). To import it, add --map "p1=PATH" or --map "automations=PATH"',
+    'Unresolved workspace of scheduled task joba: no local folder recorded. To import it, add --map "joba=PATH" or --map "automations=PATH"',
+    'Unresolved workspace of scheduled task jobb: no local folder recorded. To import it, add --map "jobb=PATH" or --map "automations=PATH"'
+  ])
+})
+
+/** Creates `repo` with a linked worktree `wt` beside it, both holding a folder `sub`. */
+function repoWithWorktree(at) {
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.org', ...args], { stdio: 'pipe' })
+  mkdirSync(at('repo/sub'), { recursive: true })
+  writeFileSync(at('repo/sub/file'), '')
+  git('init', '-q', at('repo'))
+  git('-C', at('repo'), 'add', '.')
+  git('-C', at('repo'), 'commit', '-qm', 'first')
+  git('-C', at('repo'), 'worktree', 'add', '-q', '-b', 'feature', at('wt'))
+}
+
+for (const [name, workspace, maps, expected] of [
+  ['the main checkout', 'repo', {}, { root: 'repo', strategy: { type: 'root' } }],
+  ['a linked worktree', 'wt', {}, { root: 'repo', strategy: { type: 'existing_worktree', worktreePath: 'wt' } }],
+  ['a folder in a linked worktree', 'wt/sub', {}, { root: 'repo', strategy: { type: 'existing_worktree', worktreePath: 'wt' } }],
+  ['a linked worktree mapped by ID to the main checkout', 'wt', { job: 'repo' }, { root: 'repo', strategy: { type: 'root' } }],
+  ['a linked worktree mapped by path to the main checkout', 'wt', { wt: 'repo' }, { root: 'repo', strategy: { type: 'root' } }],
+  ['a deleted folder mapped to an existing one', 'repo/gone', { job: 'mapped' }, { root: 'mapped', strategy: { type: 'root' } }]
+]) {
+  test('a scheduled task runs in ' + name, async t => {
+    const { tasks } = await importAutomations(t, ({ at, uri }) => {
+      repoWithWorktree(at)
+      return { sidecars: { job: scheduleSidecar({ agent_permissions: { workspace_uris: [uri(workspace)] } }) } }
+    }, at => Object.fromEntries(Object.entries(maps).map(([key, dir]) => [key === 'wt' ? at(key) : key, at(dir)])))
+    const { worktreePath, ...strategy } = JSON.parse(tasks.job.workspace_strategy_json)
+    if (worktreePath) strategy.worktreePath = worktreePath.split('/').at(-1)
+    assert.deepEqual({ root: tasks.job.root, strategy }, expected)
+  })
+}
+
+for (const [name, workspaces, maps, reason] of [
+  ['a deleted folder in a repository', ['repo/gone'], {}, 'repo/gone is not an existing directory. To import it, add --map "job=PATH"'],
+  ['a deleted folder outside a repository', ['gone'], {}, 'gone is not an existing directory. To import it, add --map "job=PATH"'],
+  ['a file', ['repo/sub/file'], {}, 'repo/sub/file is not an existing directory. To import it, add --map "job=PATH"'],
+  ['a mapping to a missing folder', ['repo'], { job: 'gone' }, 'gone, given with --map, is not an existing directory'],
+  ['a workspace that is only remote', ['vscode-remote://host/x'], {},
+    'no local folder recorded. To import it, add --map "job=PATH" or --map "automations=PATH"']
+]) {
+  test('a scheduled task stays unresolved with ' + name, async t => {
+    const { tasks, totals, stderr } = await importAutomations(t, ({ at, uri }) => {
+      repoWithWorktree(at)
+      return {
+        ...oneJob(folder(uri('project'))), conversations: [],
+        sidecars: { job: scheduleSidecar({
+          agent_permissions: { workspace_uris: workspaces.map(w => w.includes('://') ? w : uri(w)) }
+        }) }
+      }
+    }, at => Object.fromEntries(Object.entries(maps).map(([key, dir]) => [key, at(dir)])))
+    assert.deepEqual({ tasks, unresolved: totals.unresolvedTasks, stderr },
+      { tasks: {}, unresolved: 1, stderr: ['Unresolved workspace of scheduled task job: ' + reason] })
+  })
+}
+
+test('a conversation in a deleted folder of a repository keeps the project of the repository', async t => {
+  const { threads } = await importAutomations(t, ({ at, uri }) => {
+    repoWithWorktree(at)
+    return { conversations: [{ id: 'run', uris: JSON.stringify([uri('repo/gone')]) }] }
+  })
+  assert.deepEqual(threads, { run: 'repo' })
+})
+
+test('a scheduled task with several workspaces runs in the first local one and reports the others', async t => {
+  const { tasks, stderr } = await importAutomations(t, ({ uri }) => ({ sidecars: { job: scheduleSidecar({
+    agent_permissions: { workspace_uris: ['vscode-remote://host/x', uri('own'), uri('own') + '/', uri('other')] }
+  }) } }))
+  assert.equal(tasks.job.root, 'own')
+  assert.deepEqual(stderr, [
+    'Scheduled task job: T3 Code runs a task in one folder, here own. Folders left out: vscode-remote://host/x, other.'
+  ])
+})
+
+for (const [profile, tasks] of [
+  ['antigravity', 1], ['antigravity-cli', 1], ['antigravity-ide', 1], ['antigravity.bak', 0], ['antigravity-cli.bak', 0]
+]) {
+  test(`the source directory ${profile} ${tasks ? 'reads' : 'skips and reports'} the sibling config`, async t => {
+    const { totals, stderr } = await importAutomations(t, ({ at, uri }) => {
+      if (profile !== 'antigravity-cli.bak') mkdirSync(at('gemini/antigravity'), { recursive: true })
+      return { ...oneJob(folder(uri('project'))), conversations: [], profile }
+    })
+    assert.deepEqual({ tasks: totals.tasks, stderr }, { tasks, stderr: tasks ? [] : [
+      `Skipping scheduled automations and project folders in gemini/config: ${profile} is not the directory name of a `
+        + 'live Antigravity profile (antigravity, antigravity-cli, antigravity-ide). To import them, pass --source-home '
+        + 'with a profile of that name.'
+    ] })
+  })
+}
+
 test('Antigravity handles malformed config files, non-directory entries, and does not leak sibling config into backups', async t => {
   const { home } = fixture(t)
   const base = join(home, 'gemini')
@@ -1401,7 +1579,7 @@ test('Antigravity handles malformed config files, non-directory entries, and doe
   const backupResult = await antigravity(backupHome, (sessions, tasks) => ({ sessions, tasks }))
   assert.equal(backupResult.tasks.length, 0)
   assert.equal(backupResult.sessions[0].cwd, undefined)
-  assert.equal(backupResult.sessions[0].mapKey, 'p1')
+  assert.deepEqual(backupResult.sessions[0].mapKeys, ['p1'])
 
   // Malformed JSON and non-directory projects/sidecars entries do not crash conversation reading.
   const brokenBase = join(home, 'broken-gemini')

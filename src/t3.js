@@ -1,5 +1,5 @@
 import { DatabaseSync, backup } from 'node:sqlite'
-import { existsSync, mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync, statSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { targetStatus } from './activity.js'
@@ -11,6 +11,7 @@ const MAX_SCHEMA = 190 // the highest migration tested; T3 Code 0.1.17 is at 164
 // The defaults of the T3 Code 0.1.15 to 0.1.17 releases, for sessions whose source names no
 // model. T3 Code gives a thread without a selection its Codex default, so Codex needs no entry.
 const DEFAULT_MODELS = { antigravity: 'antigravity-default', claudeAgent: 'claude-opus-5-5' }
+const isDirectory = path => statSync(path, { throwIfNoEntry: false })?.isDirectory() === true
 const iso = time => new Date(time).toISOString()
 
 /**
@@ -80,16 +81,31 @@ function writeThread(db, project, s, messages) {
   }
 }
 
+/** Offers the most specific key, and the one that covers all automations where it applies. */
+function mapHint(keys) {
+  const offered = [keys[0], ...keys.slice(1).filter(key => key === 'automations')]
+  return 'To import it, add ' + offered.map(key => `--map "${key}=PATH"`).join(' or ')
+}
+
 function unresolvedMessage(s) {
-  const key = s.cwd ?? s.mapKey
-  if (!key) return `Unresolved workspace: none recorded (session ${s.id})`
-  return `Unresolved workspace: ${s.cwd ? '' : 'project '}${key} (session ${s.id}). To import it, add --map "${key}=PATH"`
+  const keys = s.cwd ? [s.cwd] : s.mapKeys ?? []
+  if (!keys.length) return `Unresolved workspace: none recorded (session ${s.id})`
+  return `Unresolved workspace: ${keys[0]} (session ${s.id}). ${mapHint(keys)}`
 }
 
 function unresolvedTaskMessage(task) {
-  const key = task.cwd ?? task.mapKey ?? task.sidecarId ?? task.id
-  if (task.cwd) return `Unresolved scheduled task workspace: ${key}. To import it, add --map "${key}=PATH"`
-  return `Unresolved scheduled task workspace: ${key}. To import it, add --map "${key}=PATH" or --map "automations=PATH"`
+  const name = `Unresolved workspace of scheduled task ${task.sidecarId}`
+  if (task.mapped) return `${name}: ${task.root}, given with --map, is not an existing directory`
+  const reason = !task.cwd ? 'no local folder recorded'
+    : isDirectory(task.cwd) ? `${task.cwd} belongs to no known project`
+      : `${task.cwd} is not an existing directory`
+  return `${name}: ${reason}. ${mapHint(task.mapKeys)}`
+}
+
+/** Returns the folder that the automation names, or the mapped one, when it exists. */
+function taskFolder(task) {
+  const folder = task.mapped ? task.root : task.cwd
+  return task.root && folder && isDirectory(folder) ? folder : undefined
 }
 
 const SCHEDULED_TASK_COLUMNS = [
@@ -124,7 +140,9 @@ function writeScheduledTask(db, project, task, now, options) {
   const updated = iso(Number.isFinite(task.updated) ? task.updated : now)
   const model = task.model || DEFAULT_MODELS[task.provider]
   const selection = JSON.stringify({ instanceId: task.provider, model })
-  const strategy = JSON.stringify({ type: 'root' })
+  const strategy = JSON.stringify(task.worktree
+    ? { type: 'existing_worktree', worktreePath: task.worktree }
+    : { type: 'root' })
   db.prepare(`INSERT INTO scheduled_tasks
     (task_id, title, prompt, enabled, schedule_json, project_id, thread_id, thread_mode,
      workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
@@ -204,13 +222,21 @@ export async function migrate(source, options, scheduledTasks = []) {
       const knownTask = db.prepare('SELECT 1 FROM scheduled_tasks WHERE task_id = ? LIMIT 1')
       const seenTasks = new Set()
       for (const task of activeTasks) {
-        if (!task.root) {
+        const folder = taskFolder(task)
+        if (!folder) {
           totals.unresolvedTasks++
           console.error(unresolvedTaskMessage(task))
           continue
         }
         if (seenTasks.has(task.id) || knownTask.get(task.id)) { totals.existingTasks++; continue }
         seenTasks.add(task.id)
+        // A mapping to the main checkout of the same repository also moves the task out of the linked worktree.
+        if (task.mapped) delete task.worktree
+        const dropped = task.folders?.filter(other => canonical(other) !== canonical(folder)) ?? []
+        if (dropped.length) {
+          console.error(`Scheduled task ${task.sidecarId}: T3 Code runs a task in one folder, here ${folder}. `
+            + `Folders left out: ${dropped.join(', ')}.`)
+        }
         if (task.scheduleNote) console.error(`Scheduled task ${task.sidecarId}: ${task.scheduleNote}.`)
         pendingTasks.push(task)
         taskCounts.set(task.root, (taskCounts.get(task.root) ?? 0) + 1)

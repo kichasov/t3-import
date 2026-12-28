@@ -76,17 +76,10 @@ export function locateProjects(sessions, projects, overrides = new Map(), repos)
     }
   }
   for (const s of sessions) {
-    let override = normalizedOverrides.get(s.cwd)
-      ?? (s.cwd && isAbsolute(s.cwd) ? normalizedOverrides.get(resolve(s.cwd)) : undefined)
-      ?? normalizedOverrides.get(s.remote)
-      ?? normalizedOverrides.get(s.mapKey)
-    if (override === undefined && Array.isArray(s.mapKeys)) {
-      for (const key of s.mapKeys) {
-        override = normalizedOverrides.get(key)
-        if (override !== undefined) break
-      }
-    }
+    const keys = [s.cwd, s.cwd && isAbsolute(s.cwd) && resolve(s.cwd), s.remote, ...(s.mapKeys ?? [])]
+    const override = normalizedOverrides.get(keys.find(key => normalizedOverrides.has(key)))
     if (override) {
+      s.mapped = true
       if (s.root !== override) delete s.worktree
       s.root = override
     }
