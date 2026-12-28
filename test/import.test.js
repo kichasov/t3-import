@@ -128,6 +128,36 @@ test('refuses an unknown schema and a running server', async t => {
   await assert.rejects(migrate([], { home, apply: true }), /Stop T3/)
 })
 
+// The columns that T3 Code migrations 057, 067, 126, 135, 144 and 178 add to the table of the fixture.
+const COLUMNS_133 = ['webhook_token TEXT', 'webhook_secret TEXT', 'last_run_webhook_delivery_id TEXT',
+  'pending_outcome_thread_id TEXT', 'pending_outcome_message_id TEXT']
+const COLUMNS_190 = [...COLUMNS_133, 'gate_script TEXT', "send_mode TEXT NOT NULL DEFAULT 'queue'",
+  'last_run_queued INTEGER NOT NULL DEFAULT 0', 'created_from_json TEXT']
+
+for (const [version, columns] of [[133, COLUMNS_133], [190, COLUMNS_190]]) {
+  test(`a scheduled task is written to the table of migration ${version}`, async t => {
+    const { home, db } = fixture(t)
+    for (const column of columns) db.exec('ALTER TABLE scheduled_tasks ADD COLUMN ' + column)
+    db.exec('UPDATE effect_sql_migrations SET migration_id = ' + version)
+    await migrate([], { home, apply: true }, [{
+      id: 'antigravity-schedule:job', sidecarId: 'job', provider: 'antigravity', title: ' Long\n' + 'x'.repeat(150),
+      prompt: 'Go', enabled: true, schedule: { type: 'interval', everyMs: 3600000 }, threadMode: 'new_thread',
+      cwd: home, created: 1000, updated: 2000
+    }])
+    const { project_id: project, schedule_json: schedule, workspace_strategy_json: strategy, model_selection_json: model, ...row }
+      = db.prepare('SELECT * FROM scheduled_tasks').get()
+    const added = Object.fromEntries(columns.map(column => [column.split(' ')[0], null]))
+    assert.deepEqual(row, {
+      ...added, ...(version === 190 ? { send_mode: 'queue', last_run_queued: 0 } : {}),
+      task_id: 'antigravity-schedule:job', title: 'Long ' + 'x'.repeat(145), prompt: 'Go', enabled: 0,
+      thread_id: null, thread_mode: 'new_thread', runtime_mode: 'auto', interaction_mode: 'default',
+      created_by: 'user', creation_source: 'web', created_at: '1970-01-01T00:00:01.000Z',
+      updated_at: '1970-01-01T00:00:02.000Z', next_run_at: null, last_run_at: null, last_run_status: 'never',
+      last_run_error: null, run_count: 0
+    })
+  })
+}
+
 test('locateProjects matches normalized absolute --map keys in both directions', t => {
   const { home } = fixture(t)
   const target = join(home, 'target')
@@ -1261,7 +1291,7 @@ test('Antigravity imports scheduled automations with mapping, disabled default, 
   assert.equal(preview.totals.imported, 1)
   assert.equal(preview.totals.unresolved, 4)
   assert.deepEqual(stderr, [
-    'Skipping Antigravity scheduled task (unsupported flags): bad-flags',
+    'Skipping Antigravity scheduled task (--model has no model name): bad-flags',
     'Skipping Antigravity scheduled task (unsupported command): custom-gate',
     'Skipping Antigravity scheduled task (unsupported schedule): monthly-unsupported 0 9 1 * *',
     'Unresolved workspace: daily-apm (session apm-run-1). To import it, add --map "daily-apm=PATH" or --map "automations=PATH"',
@@ -1284,7 +1314,7 @@ test('Antigravity imports scheduled automations with mapping, disabled default, 
   assert.equal(applied.totals.unresolved, 1)
   assert.equal(applied.totals.newProjects, 5)
   assert.deepEqual(stderr, [
-    'Skipping Antigravity scheduled task (unsupported flags): bad-flags',
+    'Skipping Antigravity scheduled task (--model has no model name): bad-flags',
     'Skipping Antigravity scheduled task (unsupported command): custom-gate',
     'Skipping Antigravity scheduled task (unsupported schedule): monthly-unsupported 0 9 1 * *',
     'Unresolved workspace: daemon-ignored (session daemon-run-1). To import it, add --map "daemon-ignored=PATH"',
@@ -1398,6 +1428,72 @@ async function importAutomations(t, files, maps = () => ({}), options = {}) {
     totals, home, stderr: stderr.filter(line => !line.startsWith('Backup:'))
   }
 }
+
+for (const [name, args, expected] of [
+  ['a prompt without a separator', ['check my messages'], { prompt: 'check my messages', model: 'antigravity-default' }],
+  ['a model slug after "=" and a prompt in two arguments', ['--model=gemini-4-neon', '--', 'a', 'b'], { prompt: 'a b', model: 'gemini-4-neon' }],
+  ['a separate model slug', ['--model', 'gemini-4-neon', '--', 'a'], { prompt: 'a', model: 'gemini-4-neon' }],
+  ['a tier alias', ['--model', 'Flash', '--', 'a'], { prompt: 'a', model: 'antigravity-default' }],
+  ['a prompt with a flag after the separator', ['--', '--title', 'a'], { prompt: '--title a', model: 'antigravity-default' }]
+]) {
+  test('Antigravity task arguments: ' + name, async t => {
+    const { tasks } = await importAutomations(t, () => ({
+      sidecars: { job: scheduleSidecar({ args: ['@daily', 'agentapi', 'new-conversation', ...args] }) }
+    }), at => ({ job: at('own') }))
+    const { prompt, model_selection_json: selection } = tasks.job
+    assert.deepEqual({ prompt, model: JSON.parse(selection).model }, expected)
+  })
+}
+
+for (const [name, args, reason] of [
+  ['an unknown flag', ['--title', 'secret', '--', 'secret'], 'unsupported flag --title'],
+  ['an unknown flag with a value', ['--title=secret', '--', 'secret'], 'unsupported flag --title'],
+  ['an option in place of a model', ['--model', '--unknown', '--', 'secret'], '--model has no model name'],
+  ['an option in place of a model after "="', ['--model=--unknown', '--', 'secret'], '--model has no model name'],
+  ['an empty model', ['--model=', '--', 'secret'], '--model has no model name'],
+  ['a model flag at the end', ['--model'], '--model has no model name'],
+  ['a prompt that starts with a dash', ['- secret list'], 'unexpected argument before the prompt'],
+  ['a second prompt', ['secret', 'secret'], 'unexpected argument before the prompt'],
+  ['no prompt', [], 'missing prompt'],
+  ['a blank prompt', ['--', ' '], 'missing prompt']
+]) {
+  test('Antigravity task arguments are rejected without printing the prompt: ' + name, async t => {
+    const { tasks, stderr } = await importAutomations(t, () => ({
+      sidecars: { job: scheduleSidecar({ args: ['@daily', 'agentapi', 'new-conversation', ...args] }) }
+    }), at => ({ job: at('own') }))
+    assert.deepEqual({ tasks, stderr }, { tasks: {}, stderr: [`Skipping Antigravity scheduled task (${reason}): job`] })
+  })
+}
+
+for (const [name, config, permissions, enableTasks, expected] of [
+  ['enabled in config.json', { enabled: true }, undefined, true, 1],
+  ['enabled in config.json, without --enable-tasks', { enabled: true }, undefined, false, 0],
+  ['disabled in config.json', { enabled: false }, undefined, true, 0],
+  ['with no enabled value in config.json', { projectId: 'p1' }, undefined, true, 0],
+  ['not listed in config.json', undefined, undefined, true, 0],
+  ['with an empty list of access grants', { enabled: true }, { access_grants: [] }, true, 1],
+  ['with access grants', { enabled: true }, { access_grants: ['command(secret)'] }, true, 0]
+]) {
+  test(`a scheduled task ${name} is imported ${expected ? 'enabled' : 'disabled'}`, async t => {
+    const files = () => ({
+      config: config ? { job: config } : {}, sidecars: { job: scheduleSidecar({ agent_permissions: permissions }) }
+    })
+    const { tasks, totals } = await importAutomations(t, files, at => ({ job: at('own') }), { enableTasks })
+    const preview = await importAutomations(t, files, at => ({ job: at('own') }), { enableTasks, apply: false })
+    assert.deepEqual(
+      [tasks.job.enabled, tasks.job.next_run_at !== null, totals.enabledTasks, preview.totals.enabledTasks],
+      [expected, expected === 1, expected, expected], 'enabled, has a next run, total, total of the preview')
+  })
+}
+
+test('access grants are reported by task ID and without their contents', async t => {
+  const { stderr } = await importAutomations(t, () => ({
+    sidecars: { job: scheduleSidecar({ agent_permissions: { access_grants: ['command(secret)'] } }) }
+  }), at => ({ job: at('own') }))
+  assert.deepEqual(stderr, ['Scheduled task job: its access_grants are not imported, because T3 Code has no per-task '
+    + 'permission list. The task is imported disabled, even with --enable-tasks. Review its permission mode in T3 Code '
+    + 'before you enable it.'])
+})
 
 const folder = uri => ({ projectResources: { resources: [{ folderUri: uri }] } })
 const run = { id: 'run', projectId: 'p1' }
@@ -1670,11 +1766,9 @@ test('scheduled task import respects --project filter, validates scheduled_tasks
     display_name: 'CLI Scheduled Job',
     args: ['@midnight', 'agentapi', 'new-conversation', '--model=inherit', '--', 'Run nightly job.']
   }))
-  const cliOut = execFileSync(process.execPath, [
-    'src/cli.js', 'antigravity', '--list', '--apply', '--enable-tasks',
-    '--source-home', cliSource, '--t3-home', cliTarget.home,
-    '--map', `automations=${cliAutoProj}`
-  ], { encoding: 'utf8' })
+  const cliArgs = home => ['antigravity', '--list', '--apply', '--source-home', cliSource, '--t3-home', home,
+    '--map', `automations=${cliAutoProj}`]
+  const cliOut = runCli([...cliArgs(cliTarget.home), '--enable-tasks'])
   assert.match(cliOut, /1 .*cli-auto \(scheduled tasks\)/)
   assert.match(cliOut, /tasks: 1/)
   const cliTask = cliTarget.db.prepare('SELECT task_id, title, enabled, next_run_at, model_selection_json FROM scheduled_tasks').get()
@@ -1683,4 +1777,9 @@ test('scheduled task import respects --project filter, validates scheduled_tasks
   assert.equal(cliTask.enabled, 1)
   assert.ok(Number.isFinite(Date.parse(cliTask.next_run_at)), `expected ISO next_run_at, got ${cliTask.next_run_at}`)
   assert.deepEqual(JSON.parse(cliTask.model_selection_json), { instanceId: 'antigravity', model: 'antigravity-default' })
+
+  const defaultTarget = fixture(t)
+  assert.match(runCli(cliArgs(defaultTarget.home)), /enabledTasks: 0/)
+  assert.deepEqual({ ...defaultTarget.db.prepare('SELECT enabled, next_run_at FROM scheduled_tasks').get() },
+    { enabled: 0, next_run_at: null })
 })

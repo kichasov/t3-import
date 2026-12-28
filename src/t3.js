@@ -9,7 +9,8 @@ import { reportSkipped } from './source.js'
 const MIN_SCHEMA = 133 // T3 Code 0.1.15
 const MAX_SCHEMA = 190 // the highest migration tested; T3 Code 0.1.17 is at 164
 // The defaults of the T3 Code 0.1.15 to 0.1.17 releases, for sessions whose source names no
-// model. T3 Code gives a thread without a selection its Codex default, so Codex needs no entry.
+// model. T3 Code resolves antigravity-default to Antigravity's active default model, and gives a
+// thread without a selection its Codex default, so Codex needs no entry.
 const DEFAULT_MODELS = { antigravity: 'antigravity-default', claudeAgent: 'claude-opus-5-5' }
 const isDirectory = path => statSync(path, { throwIfNoEntry: false })?.isDirectory() === true
 const iso = time => new Date(time).toISOString()
@@ -132,12 +133,9 @@ function validateScheduledTasksTable(db) {
   }
 }
 
-function writeScheduledTask(db, project, task, now, options) {
-  const title = (task.title || task.sidecarId || task.id).trim().replace(/\s+/g, ' ').slice(0, 150)
-  const enabled = Boolean(options.enableTasks && task.enabled)
-  const nextRunAt = enabled ? computeNextRunAt(task.schedule, now) : null
-  const created = iso(Number.isFinite(task.created) ? task.created : now)
-  const updated = iso(Number.isFinite(task.updated) ? task.updated : now)
+function writeScheduledTask(db, project, task, now) {
+  const title = task.title.trim().replace(/\s+/g, ' ').slice(0, 150)
+  const nextRunAt = task.enabled ? computeNextRunAt(task.schedule, now) : null
   const model = task.model || DEFAULT_MODELS[task.provider]
   const selection = JSON.stringify({ instanceId: task.provider, model })
   const strategy = JSON.stringify(task.worktree
@@ -149,8 +147,8 @@ function writeScheduledTask(db, project, task, now, options) {
      created_by, creation_source, created_at, updated_at, next_run_at,
      last_run_at, last_run_status, last_run_error, run_count)
     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'auto', 'default', 'user', 'web', ?, ?, ?, NULL, 'never', NULL, 0)`)
-    .run(task.id, title, task.prompt, enabled ? 1 : 0, JSON.stringify(task.schedule), project,
-      task.threadMode || 'new_thread', strategy, selection, created, updated, nextRunAt)
+    .run(task.id, title, task.prompt, task.enabled ? 1 : 0, JSON.stringify(task.schedule), project,
+      task.threadMode, strategy, selection, iso(task.created), iso(task.updated), nextRunAt)
 }
 
 function checkClosed(dir) {
@@ -182,7 +180,7 @@ export async function migrate(source, options, scheduledTasks = []) {
     const totals = {
       imported: 0, settled: 0, archived: 0, unarchived: 0, messages: 0,
       existing: 0, empty: 0, skipped: 0, unresolved: 0, newProjects: 0,
-      tasks: 0, existingTasks: 0, unresolvedTasks: 0
+      tasks: 0, enabledTasks: 0, existingTasks: 0, unresolvedTasks: 0
     }
     const counts = new Map()
     const taskCounts = new Map()
@@ -238,6 +236,13 @@ export async function migrate(source, options, scheduledTasks = []) {
             + `Folders left out: ${dropped.join(', ')}.`)
         }
         if (task.scheduleNote) console.error(`Scheduled task ${task.sidecarId}: ${task.scheduleNote}.`)
+        if (task.hasAccessGrants) {
+          console.error(`Scheduled task ${task.sidecarId}: its access_grants are not imported, because T3 Code has no `
+            + 'per-task permission list. The task is imported disabled, even with --enable-tasks. '
+            + 'Review its permission mode in T3 Code before you enable it.')
+        }
+        task.enabled = Boolean(options.enableTasks && task.enabled && !task.hasAccessGrants)
+        if (task.enabled) totals.enabledTasks++
         pendingTasks.push(task)
         taskCounts.set(task.root, (taskCounts.get(task.root) ?? 0) + 1)
         totals.tasks++
@@ -262,7 +267,7 @@ export async function migrate(source, options, scheduledTasks = []) {
         const writeNow = Date.now()
         for (const task of pendingTasks) {
           if (!projects.has(task.root)) projects.set(task.root, createProject(db, task.root, iso(writeNow)))
-          writeScheduledTask(db, projects.get(task.root), task, writeNow, options)
+          writeScheduledTask(db, projects.get(task.root), task, writeNow)
         }
         db.exec('COMMIT')
       } catch (error) {

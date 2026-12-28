@@ -9,8 +9,6 @@ const TRAILING_METADATA = /(?:(?:^|\n)[ \t]*<(ADDITIONAL_METADATA|USER_SETTINGS_
 // The tokens of protobuf text format: a field name, a string, a brace, or a scalar.
 const PB_TOKEN = /(\w+)\s*:|"((?:\\.|[^"\\])*)"|([{}])|([^\s{}":]+)/g
 const PB_ESCAPE = /((?:\\[0-7]{3})+)|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})|\\(.)/g
-// T3 Code's Antigravity adapter resolves this sentinel to the active default chat model.
-const DEFAULT_TASK_MODEL = 'antigravity-default'
 const TASK_MODEL_ALIASES = new Set(['flash', 'flash_lite', 'pro', 'inherit'])
 // T3 Code stores the next run as a date with a four-digit year.
 const MAX_RUN_TIME = Date.UTC(9999, 11, 31)
@@ -329,25 +327,24 @@ function parseScheduleArgs(args) {
   }
   if (args[i] !== 'agentapi' || args[i + 1] !== 'new-conversation') return { error: 'unsupported command' }
   i += 2
-  let model = DEFAULT_TASK_MODEL
+  let model
   let prompt
   const dashDash = args.indexOf('--', i)
   const flagEnd = dashDash === -1 ? args.length : dashDash
   for (let j = i; j < flagEnd; j++) {
     const token = args[j]
-    if (token.startsWith('--model=')) {
-      const value = token.slice('--model='.length).trim()
-      if (!value) return { error: 'unsupported flags' }
-      model = TASK_MODEL_ALIASES.has(value.toLowerCase()) ? DEFAULT_TASK_MODEL : value
-    } else if (token === '--model') {
-      if (j + 1 >= flagEnd) return { error: 'unsupported flags' }
-      const value = args[++j].trim()
-      if (!value) return { error: 'unsupported flags' }
-      model = TASK_MODEL_ALIASES.has(value.toLowerCase()) ? DEFAULT_TASK_MODEL : value
+    if (token === '--model' || token.startsWith('--model=')) {
+      const raw = token === '--model' ? args.slice(++j, flagEnd)[0] : token.slice('--model='.length)
+      const value = raw?.trim()
+      if (!value || value.startsWith('-')) return { error: '--model has no model name' }
+      // T3 Code has no tiers, so an alias leaves the choice to its default model.
+      model = TASK_MODEL_ALIASES.has(value.toLowerCase()) ? undefined : value
     } else if (dashDash === -1 && !token.startsWith('-') && prompt === undefined) {
       prompt = token
     } else {
-      return { error: 'unsupported flags' }
+      // Only a flag is named: any other argument can be a part of the prompt.
+      const flag = token.match(/^(--?[\w-]+)(?:=[\s\S]*)?$/)?.[1]
+      return { error: flag ? `unsupported flag ${flag}` : 'unexpected argument before the prompt' }
     }
   }
   if (dashDash !== -1) {
@@ -467,6 +464,7 @@ function readAntigravityConfig(home) {
       const uris = spec.agent_permissions?.workspace_uris
       const folders = distinctFolders(uris)
       const cwd = folders.length ? firstFileUriPath(uris) : projects.get(projectId)?.cwd
+      const grants = spec.agent_permissions?.access_grants
       const stat = statSync(specPath)
       const updated = Math.floor(stat.mtimeMs)
       const created = Math.min(updated, Math.floor(stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.mtimeMs))
@@ -477,6 +475,7 @@ function readAntigravityConfig(home) {
         title: nonEmpty(spec.display_name) || sidecarId,
         prompt: parsedArgs.prompt,
         enabled: cfg?.enabled === true,
+        hasAccessGrants: grants != null && !(Array.isArray(grants) && !grants.length),
         schedule: converted.schedule,
         scheduleNote: converted.note,
         threadMode: parsedArgs.threadMode,
