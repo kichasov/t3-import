@@ -12,6 +12,9 @@ const PB_ESCAPE = /((?:\\[0-7]{3})+)|\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})|\\(
 // T3 Code's Antigravity adapter resolves this sentinel to the active default chat model.
 const DEFAULT_TASK_MODEL = 'antigravity-default'
 const TASK_MODEL_ALIASES = new Set(['flash', 'flash_lite', 'pro', 'inherit'])
+// T3 Code stores the next run as a date with a four-digit year.
+const MAX_RUN_TIME = Date.UTC(9999, 11, 31)
+const DAY_MS = 86400000
 const DOW_NAMES = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 }
 
 function parseTime(value) {
@@ -158,23 +161,45 @@ function tzOffsetMinutes(timeZone, ms) {
   return Math.round((asUtc - Math.floor(ms / 1000) * 1000) / 60000)
 }
 
+/** Returns how many minutes the clocks of `to` are ahead of those of `from`, for each day of the year after `now`. */
+function yearOfOffsets(from, to, now) {
+  return Array.from({ length: 366 }, (_, day) => {
+    const time = now + day * DAY_MS
+    return tzOffsetMinutes(to, time) - tzOffsetMinutes(from, time)
+  })
+}
+
 function convertFixedTime(hour, minute, weekdays, cronTz, targetTz, now) {
+  const time = `${pad2(hour)}:${pad2(minute)}`
   if (!cronTz || cronTz === targetTz) {
-    return { type: 'fixed_time', timeOfDay: `${pad2(hour)}:${pad2(minute)}`, ...(weekdays ? { weekdays } : {}) }
+    return { schedule: { type: 'fixed_time', timeOfDay: time, ...(weekdays ? { weekdays } : {}) } }
   }
-  const delta = tzOffsetMinutes(targetTz, now) - tzOffsetMinutes(cronTz, now)
-  const total = hour * 60 + minute + delta
+  const offsets = yearOfOffsets(cronTz, targetTz, now)
+  const total = hour * 60 + minute + offsets[0]
   const dayShift = Math.floor(total / 1440)
   const wrapped = ((total % 1440) + 1440) % 1440
-  const localHour = Math.floor(wrapped / 60)
-  const localMinute = wrapped % 60
+  const timeOfDay = `${pad2(Math.floor(wrapped / 60))}:${pad2(wrapped % 60)}`
   const shifted = weekdays
     ? [...new Set(weekdays.map(d => ((d + dayShift) % 7 + 7) % 7))].sort((a, b) => a - b)
     : undefined
+  const schedule = { type: 'fixed_time', timeOfDay, ...(shifted ? { weekdays: shifted } : {}) }
+  const shift = Math.max(...offsets.map(offset => Math.abs(offset - offsets[0])))
+  if (!shift) return { schedule }
   return {
-    type: 'fixed_time',
-    timeOfDay: `${pad2(localHour)}:${pad2(localMinute)}`,
-    ...(shifted ? { weekdays: shifted } : {})
+    schedule,
+    note: `${time} ${cronTz} is stored as ${timeOfDay} local time (${targetTz}). The difference between the two time `
+      + `zones changes during the year, so the task runs up to ${shift} minutes off for part of it`
+  }
+}
+
+function clockInterval(everyMs, expr) {
+  const schedule = { type: 'interval', everyMs }
+  if (everyMs === 60000) return { schedule }
+  const period = everyMs % 3600000 ? `${everyMs / 60000}-minute` : `${everyMs / 3600000}-hour`
+  return {
+    schedule,
+    note: `T3 Code keeps only the ${period} period of "${expr}" and counts it from the import or from the moment `
+      + 'you enable the task, not from the clock'
   }
 }
 
@@ -187,11 +212,12 @@ function parseEveryDuration(raw) {
 
 function parseDowToken(raw) {
   const key = raw.toLowerCase()
-  if (key in DOW_NAMES) return DOW_NAMES[key]
+  if (Object.hasOwn(DOW_NAMES, key)) return DOW_NAMES[key]
   if (/^[0-7]$/.test(key)) return Number(key)
   return null
 }
 
+/** Returns the weekdays (0 is Sunday), undefined when the field matches every day, or null when it is unsupported. */
 function parseDowField(field) {
   if (field === '*') return undefined
   const days = new Set()
@@ -228,6 +254,11 @@ function parseDowField(field) {
   return sorted.length === 7 ? undefined : sorted
 }
 
+/**
+ * Converts a cron expression to a T3 Code schedule, or returns null when it is outside the supported subset.
+ *
+ * `note` is present when the schedule does not keep the run times of the expression, and says what is lost.
+ */
 export function parseAntigravitySchedule(spec, { now = Date.now(), timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone } = {}) {
   if (typeof spec !== 'string') return null
   let expr = spec.trim()
@@ -242,13 +273,13 @@ export function parseAntigravitySchedule(spec, { now = Date.now(), timeZone = In
   }
   if (expr.startsWith('@')) {
     const lower = expr.toLowerCase()
-    if (lower === '@hourly') return { type: 'interval', everyMs: 3600000 }
+    if (lower === '@hourly') return clockInterval(3600000, expr)
     if (lower === '@daily' || lower === '@midnight') return convertFixedTime(0, 0, undefined, cronTz, timeZone, now)
     if (lower === '@weekly') return convertFixedTime(0, 0, [0], cronTz, timeZone, now)
     const everyMatch = expr.match(/^@every\s+(.+)$/i)
     if (everyMatch) {
       const everyMs = parseEveryDuration(everyMatch[1])
-      return everyMs != null ? { type: 'interval', everyMs } : null
+      return everyMs != null && now + everyMs < MAX_RUN_TIME ? { schedule: { type: 'interval', everyMs } } : null
     }
     return null
   }
@@ -259,18 +290,18 @@ export function parseAntigravitySchedule(spec, { now = Date.now(), timeZone = In
   const singleMin = /^\d+$/.test(minField) ? Number(minField) : null
   const singleHour = /^\d+$/.test(hourField) ? Number(hourField) : null
   if (dowField === '*') {
-    if (minField === '*' && hourField === '*') return { type: 'interval', everyMs: 60000 }
+    if (minField === '*' && hourField === '*') return clockInterval(60000, expr)
     const minStep = minField.match(/^\*\/(\d+)$/)
     if (minStep && hourField === '*') {
       const n = Number(minStep[1])
-      return n >= 1 && n <= 59 && 60 % n === 0 ? { type: 'interval', everyMs: n * 60000 } : null
+      return n >= 1 && n <= 59 && 60 % n === 0 ? clockInterval(n * 60000, expr) : null
     }
     if (singleMin != null && singleMin <= 59) {
-      if (hourField === '*') return { type: 'interval', everyMs: 3600000 }
+      if (hourField === '*') return clockInterval(3600000, expr)
       const hourStep = hourField.match(/^\*\/(\d+)$/)
       if (hourStep) {
         const n = Number(hourStep[1])
-        return n >= 1 && n <= 23 && 24 % n === 0 ? { type: 'interval', everyMs: n * 3600000 } : null
+        return n >= 1 && n <= 23 && 24 % n === 0 ? clockInterval(n * 3600000, expr) : null
       }
     }
   }
@@ -401,8 +432,8 @@ function readAntigravityConfig(home) {
         console.error(`Skipping Antigravity scheduled task (${parsedArgs.error}):`, sidecarId)
         continue
       }
-      const schedule = parseAntigravitySchedule(parsedArgs.scheduleSpec)
-      if (!schedule) {
+      const converted = parseAntigravitySchedule(parsedArgs.scheduleSpec)
+      if (!converted) {
         console.error('Skipping Antigravity scheduled task (unsupported schedule):', sidecarId, parsedArgs.scheduleSpec)
         continue
       }
@@ -420,7 +451,8 @@ function readAntigravityConfig(home) {
         title: nonEmpty(spec.display_name) || sidecarId,
         prompt: parsedArgs.prompt,
         enabled: cfg?.enabled === true,
-        schedule,
+        schedule: converted.schedule,
+        scheduleNote: converted.note,
         threadMode: parsedArgs.threadMode,
         model: parsedArgs.model,
         cwd,

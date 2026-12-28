@@ -980,175 +980,177 @@ test('a session without a recorded model gets the T3 Code default for its provid
   ])
 })
 
-test('parseAntigravitySchedule converts fixed_time, weekdays, intervals, descriptors, and timezones', () => {
-  const winter = Date.parse('2026-12-28T10:00:00Z')
-  assert.deepEqual(
-    parseAntigravitySchedule('CRON_TZ=Europe/Moscow 0 10 * * *', { now: winter, timeZone: 'Europe/Moscow' }),
-    { type: 'fixed_time', timeOfDay: '10:00' }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('CRON_TZ=Europe/Moscow 0 13 * * 1-5', { now: winter, timeZone: 'Europe/Moscow' }),
-    { type: 'fixed_time', timeOfDay: '13:00', weekdays: [1, 2, 3, 4, 5] }
-  )
-  // 22:00 America/Los_Angeles (UTC-8 in Dec) shifts to 06:00 next day in UTC, advancing Mon-Fri to Tue-Sat.
-  assert.deepEqual(
-    parseAntigravitySchedule('CRON_TZ=America/Los_Angeles 0 22 * * 1-5', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '06:00', weekdays: [2, 3, 4, 5, 6] }
-  )
-  // 02:00 Asia/Tokyo (UTC+9) shifts to 17:00 previous day in UTC, moving Monday to Sunday.
-  assert.deepEqual(
-    parseAntigravitySchedule('CRON_TZ=Asia/Tokyo 0 2 * * 1', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '17:00', weekdays: [0] }
-  )
-  // On a midnight spring-forward day, matching offsets between Havana and New York keep timeOfDay and weekday intact.
-  assert.deepEqual(
-    parseAntigravitySchedule('CRON_TZ=America/Havana 30 0 * * 0', {
-      now: Date.parse('2026-03-08T12:00:00Z'), timeZone: 'America/New_York'
-    }),
-    { type: 'fixed_time', timeOfDay: '00:30', weekdays: [0] }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('TZ=UTC 30 9 * * MON,WED,FRI', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '09:30', weekdays: [1, 3, 5] }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('0 8 * * 5-1', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '08:00', weekdays: [0, 1, 5, 6] }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('0 8 * * 5-7', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '08:00', weekdays: [0, 5, 6] }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('0 8 * * 7-2', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '08:00', weekdays: [0, 1, 2] }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('0 8 * * 0-7', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '08:00' }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('0 8 * * 7', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '08:00', weekdays: [0] }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('0 8 * * 7-7', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '08:00', weekdays: [0] }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('0 8 * * 7-7/2', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '08:00', weekdays: [0] }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('0 8 * * 7-0', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '08:00', weekdays: [0] }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('0 8 * * 0-0', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '08:00', weekdays: [0] }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('0 8 * * */2', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '08:00', weekdays: [0, 2, 4, 6] }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('0 8 * * 1/2', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '08:00', weekdays: [1, 3, 5] }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('15 6 * * 1-5/2', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '06:15', weekdays: [1, 3, 5] }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('@daily', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '00:00' }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('@midnight', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '00:00' }
-  )
-  assert.deepEqual(
-    parseAntigravitySchedule('@weekly', { now: winter, timeZone: 'UTC' }),
-    { type: 'fixed_time', timeOfDay: '00:00', weekdays: [0] }
-  )
-  assert.deepEqual(parseAntigravitySchedule('@hourly'), { type: 'interval', everyMs: 3600000 })
-  assert.deepEqual(parseAntigravitySchedule('@every 60s'), { type: 'interval', everyMs: 60000 })
-  assert.deepEqual(parseAntigravitySchedule('@every 1h30m'), { type: 'interval', everyMs: 5400000 })
-  assert.deepEqual(parseAntigravitySchedule('* * * * *'), { type: 'interval', everyMs: 60000 })
-  assert.deepEqual(parseAntigravitySchedule('*/1 * * * *'), { type: 'interval', everyMs: 60000 })
-  assert.deepEqual(parseAntigravitySchedule('*/15 * * * *'), { type: 'interval', everyMs: 900000 })
-  assert.deepEqual(parseAntigravitySchedule('0 * * * *'), { type: 'interval', everyMs: 3600000 })
-  assert.deepEqual(parseAntigravitySchedule('0 */1 * * *'), { type: 'interval', everyMs: 3600000 })
-  assert.deepEqual(parseAntigravitySchedule('30 */4 * * *'), { type: 'interval', everyMs: 14400000 })
+const WINTER = Date.parse('2026-12-28T10:00:00Z')
+const SUMMER = Date.parse('2026-07-15T12:00:00Z')
+const fixedTime = (timeOfDay, weekdays) => ({ type: 'fixed_time', timeOfDay, ...(weekdays ? { weekdays } : {}) })
+const interval = everyMs => ({ type: 'interval', everyMs })
 
-  for (const unsupported of [
-    '',
-    'CRON_TZ=Not/A_Zone 0 9 * * *',
-    '@monthly',
-    '@yearly',
-    '@every1h',
-    '@every 59s',
-    '0 9 1 * *',
-    '0 9 * 1 *',
-    '0 9,17 * * *',
-    '*/7 * * * *',
-    '*/60 * * * *',
-    '0 */5 * * *',
-    '0 */24 * * *',
-    '0 24 * * *',
-    '60 9 * * *',
-    '0 9 * * 8',
-    '0 9 * * 1-5/0',
-    '0 9 * * * *'
-  ]) {
-    assert.equal(parseAntigravitySchedule(unsupported, { now: winter, timeZone: 'UTC' }), null, unsupported)
+for (const [spec, schedule, { now = WINTER, timeZone = 'UTC' } = {}] of [
+  ['CRON_TZ=Europe/Moscow 0 10 * * *', fixedTime('10:00'), { timeZone: 'Europe/Moscow' }],
+  ['CRON_TZ=Europe/Moscow 0 13 * * 1-5', fixedTime('13:00', [1, 2, 3, 4, 5]), { timeZone: 'Europe/Moscow' }],
+  ['CRON_TZ=UTC 0 9 * * *', fixedTime('12:00'), { timeZone: 'Europe/Moscow' }],
+  ['CRON_TZ=America/New_York 0 9 * * *', fixedTime('09:00'), { timeZone: 'America/Toronto' }],
+  ['CRON_TZ=Asia/Tokyo 0 2 * * 1', fixedTime('17:00', [0])],
+  ['CRON_TZ=Asia/Tokyo @daily', fixedTime('15:00')],
+  ['CRON_TZ=Asia/Tokyo @weekly', fixedTime('15:00', [6])],
+  ['TZ=UTC 30 9 * * MON,WED,FRI', fixedTime('09:30', [1, 3, 5])],
+  ['0 8 * * 5-1', fixedTime('08:00', [0, 1, 5, 6])],
+  ['0 8 * * 5-7', fixedTime('08:00', [0, 5, 6])],
+  ['0 8 * * 7-2', fixedTime('08:00', [0, 1, 2])],
+  ['0 8 * * 0-7', fixedTime('08:00')],
+  ['0 8 * * 7', fixedTime('08:00', [0])],
+  ['0 8 * * 7-7', fixedTime('08:00', [0])],
+  ['0 8 * * 7-7/2', fixedTime('08:00', [0])],
+  ['0 8 * * 7-0', fixedTime('08:00', [0])],
+  ['0 8 * * 0-0', fixedTime('08:00', [0])],
+  ['0 8 * * */2', fixedTime('08:00', [0, 2, 4, 6])],
+  ['0 8 * * 1/2', fixedTime('08:00', [1, 3, 5])],
+  ['15 6 * * 1-5/2', fixedTime('06:15', [1, 3, 5])],
+  ['@daily', fixedTime('00:00')],
+  ['@midnight', fixedTime('00:00')],
+  ['@weekly', fixedTime('00:00', [0])],
+  ['@every 60s', interval(60000)],
+  ['@every 1h30m', interval(5400000)],
+  ['CRON_TZ=America/New_York @every 90m', interval(5400000)],
+  ['* * * * *', interval(60000)],
+  ['*/1 * * * *', interval(60000)]
+]) {
+  test(`cron "${spec}" converts for a host in ${timeZone} without a note`, () => {
+    assert.deepEqual(parseAntigravitySchedule(spec, { now, timeZone }), { schedule })
+  })
+}
+
+for (const [spec, everyMs, period] of [
+  ['@hourly', 3600000, '1-hour'],
+  ['*/15 * * * *', 900000, '15-minute'],
+  ['0 * * * *', 3600000, '1-hour'],
+  ['0 */1 * * *', 3600000, '1-hour'],
+  ['30 */4 * * *', 14400000, '4-hour'],
+  ['CRON_TZ=Asia/Kolkata 45 * * * *', 3600000, '1-hour']
+]) {
+  test(`cron "${spec}" converts to an interval with a note about the lost clock times`, () => {
+    assert.deepEqual(parseAntigravitySchedule(spec, { now: WINTER, timeZone: 'UTC' }), {
+      schedule: interval(everyMs),
+      note: `T3 Code keeps only the ${period} period of "${spec.replace(/^CRON_TZ=\S+ /, '')}" and counts it from the `
+        + 'import or from the moment you enable the task, not from the clock'
+    })
+  })
+}
+
+for (const [spec, schedule, start, shift, { now = WINTER, timeZone = 'UTC' } = {}] of [
+  ['CRON_TZ=America/New_York 0 9 * * *', fixedTime('14:00'), '09:00 America/New_York', 60],
+  ['CRON_TZ=America/New_York 0 9 * * *', fixedTime('13:00'), '09:00 America/New_York', 60, { now: SUMMER }],
+  // 22:00 on Monday in Los Angeles is 06:00 on Tuesday in UTC.
+  ['CRON_TZ=America/Los_Angeles 0 22 * * 1-5', fixedTime('06:00', [2, 3, 4, 5, 6]), '22:00 America/Los_Angeles', 60],
+  // The two zones change their clocks on different dates, a week apart in autumn.
+  ['CRON_TZ=America/New_York 5 9 * * *', fixedTime('15:05'), '09:05 America/New_York', 60, { timeZone: 'Europe/Berlin' }],
+  ['CRON_TZ=UTC 0 9 * * *', fixedTime('20:00'), '09:00 UTC', 30, { timeZone: 'Australia/Lord_Howe' }],
+  ['CRON_TZ=America/New_York @daily', fixedTime('05:00'), '00:00 America/New_York', 60],
+  ['CRON_TZ=America/New_York @weekly', fixedTime('05:00', [0]), '00:00 America/New_York', 60]
+]) {
+  test(`cron "${spec}" from ${new Date(now).toISOString()} for a host in ${timeZone} has a note about the shift`, () => {
+    assert.deepEqual(parseAntigravitySchedule(spec, { now, timeZone }), {
+      schedule,
+      note: `${start} is stored as ${schedule.timeOfDay} local time (${timeZone}). The difference between the two time `
+        + `zones changes during the year, so the task runs up to ${shift} minutes off for part of it`
+    })
+  })
+}
+
+for (const spec of [
+  '',
+  'CRON_TZ=Not/A_Zone 0 9 * * *',
+  '@monthly',
+  '@yearly',
+  '@every1h',
+  '@every 59s',
+  '@every 2400000000h',
+  '0 9 1 * *',
+  '0 9 * 1 *',
+  '0 9,17 * * *',
+  '*/7 * * * *',
+  '*/60 * * * *',
+  '0 */5 * * *',
+  '0 */24 * * *',
+  '0 24 * * *',
+  '60 9 * * *',
+  '0 9 * * 8',
+  '0 9 * * 1-5/0',
+  '0 9 * * constructor',
+  '0 9 * * __proto__',
+  '0 9 * * * *'
+]) {
+  test(`cron "${spec}" is unsupported`, () => {
+    assert.equal(parseAntigravitySchedule(spec, { now: WINTER, timeZone: 'UTC' }), null)
+  })
+}
+
+function nextRunIn(TZ, schedule, now) {
+  const script = `
+    import { computeNextRunAt } from ${JSON.stringify(pathToFileURL(resolve(import.meta.dirname, '../src/t3.js')).href)}
+    process.stdout.write(String(computeNextRunAt(...JSON.parse(process.argv[1]))))`
+  return execFileSync(process.execPath, ['--input-type=module', '-e', script, JSON.stringify([schedule, Date.parse(now)])],
+    { encoding: 'utf8', env: { ...process.env, TZ } })
+}
+
+// 2026-12-28 is a Monday.
+for (const [name, TZ, schedule, now, expected] of [
+  ['an interval counts from now', 'UTC', interval(60000), '2026-12-28T10:00:00Z', '2026-12-28T10:01:00.000Z'],
+  ['an interval under a minute is invalid', 'UTC', interval(59999), '2026-12-28T10:00:00Z', 'null'],
+  ['hour 24 is invalid', 'UTC', fixedTime('24:00'), '2026-12-28T10:00:00Z', 'null'],
+  ['minute 60 is invalid', 'UTC', fixedTime('10:60'), '2026-12-28T10:00:00Z', 'null'],
+  ['a later time runs today', 'UTC', fixedTime('13:00'), '2026-12-28T10:00:00Z', '2026-12-28T13:00:00.000Z'],
+  ['the present time runs tomorrow', 'UTC', fixedTime('10:00'), '2026-12-28T10:00:00Z', '2026-12-29T10:00:00.000Z'],
+  ['a weekday schedule skips the weekend', 'UTC', fixedTime('13:00', [1, 2, 3, 4, 5]), '2027-01-01T14:00:00Z', '2027-01-04T13:00:00.000Z'],
+  ['the time of day is local', 'Europe/Moscow', fixedTime('13:00'), '2026-12-28T09:30:00Z', '2026-12-28T10:00:00.000Z'],
+  ['a time skipped in spring moves forward', 'America/New_York', fixedTime('02:30'), '2026-03-08T06:00:00Z', '2026-03-08T07:30:00.000Z'],
+  ['a midnight skipped in spring keeps its weekday', 'America/Havana', fixedTime('00:30', [0]), '2026-03-08T04:00:00Z', '2026-03-08T05:30:00.000Z'],
+  ['a time repeated in autumn runs at the first one', 'Europe/Berlin', fixedTime('02:30'), '2026-10-25T00:15:00Z', '2026-10-25T00:30:00.000Z'],
+  ['a time repeated in autumn runs at the first one', 'America/New_York', fixedTime('01:30'), '2026-11-01T05:15:00Z', '2026-11-01T05:30:00.000Z']
+]) {
+  test(`computeNextRunAt in ${TZ}: ${name}`, () => assert.equal(nextRunIn(TZ, schedule, now), expected))
+}
+
+/** Writes an Antigravity profile with its sibling config directory and returns the path of the profile. */
+function automationSource(home, { config = {}, projects = {}, sidecars = {}, conversations = [], profile = 'antigravity' }) {
+  const source = join(home, 'gemini', profile)
+  const configDir = join(home, 'gemini', 'config')
+  mkdirSync(source, { recursive: true })
+  mkdirSync(join(configDir, 'projects'), { recursive: true })
+  writeFileSync(join(configDir, 'config.json'), JSON.stringify({ sidecars: config }))
+  for (const [id, project] of Object.entries(projects)) {
+    writeFileSync(join(configDir, 'projects', id + '.json'), JSON.stringify({ id, ...project }))
   }
-})
+  for (const [id, sidecar] of Object.entries(sidecars)) {
+    mkdirSync(join(configDir, 'sidecars', id), { recursive: true })
+    writeFileSync(join(configDir, 'sidecars', id, 'sidecar.json'), JSON.stringify(sidecar))
+  }
+  createAntigravityDb(source, conversations.map(c => ({ updated: '2026-12-28 07:00:00+00:00', ...c })))
+  for (const { id } of conversations) {
+    writeAntigravityTranscript(source, id, [{ type: 'USER_INPUT', created_at: '2026-12-28T07:00:00Z', content: 'Run' }])
+  }
+  return source
+}
 
-test('computeNextRunAt computes next UTC instant across weekdays, boundaries, DST transitions, and local time', () => {
-  // 2026-12-28 is a Monday.
-  const now = Date.parse('2026-12-28T10:00:00Z')
-  assert.equal(computeNextRunAt({ type: 'interval', everyMs: 60000 }, now, 'UTC'), '2026-12-28T10:01:00.000Z')
-  assert.equal(computeNextRunAt({ type: 'interval', everyMs: 59999 }, now, 'UTC'), null)
-  assert.equal(computeNextRunAt({ type: 'fixed_time', timeOfDay: '24:00' }, now, 'UTC'), null)
-  assert.equal(computeNextRunAt({ type: 'fixed_time', timeOfDay: '10:60' }, now, 'UTC'), null)
-  assert.equal(computeNextRunAt({ type: 'fixed_time', timeOfDay: '13:00' }, now, 'UTC'), '2026-12-28T13:00:00.000Z')
-  // Exact match at 10:00 advances to the next matching day.
-  assert.equal(computeNextRunAt({ type: 'fixed_time', timeOfDay: '10:00' }, now, 'UTC'), '2026-12-29T10:00:00.000Z')
-  // Friday 2027-01-01 at 14:00 with Mon-Fri skips weekend to Monday 2027-01-04.
-  assert.equal(
-    computeNextRunAt({ type: 'fixed_time', timeOfDay: '13:00', weekdays: [1, 2, 3, 4, 5] }, Date.parse('2027-01-01T14:00:00Z'), 'UTC'),
-    '2027-01-04T13:00:00.000Z'
-  )
-  // Timezone offset: 13:00 Europe/Moscow is 10:00 UTC, so at 09:30 UTC it fires at 10:00 UTC same day.
-  assert.equal(
-    computeNextRunAt({ type: 'fixed_time', timeOfDay: '13:00' }, Date.parse('2026-12-28T09:30:00Z'), 'Europe/Moscow'),
-    '2026-12-28T10:00:00.000Z'
-  )
-  // DST spring-forward shifts non-existent wall time forward past the gap (matching JS Date), never backwards.
-  assert.equal(
-    computeNextRunAt({ type: 'fixed_time', timeOfDay: '02:30' }, Date.parse('2026-03-08T06:00:00Z'), 'America/New_York'),
-    '2026-03-08T07:30:00.000Z'
-  )
-  assert.equal(
-    computeNextRunAt({ type: 'fixed_time', timeOfDay: '00:30', weekdays: [0] }, Date.parse('2026-03-08T04:00:00Z'), 'America/Havana'),
-    '2026-03-08T05:30:00.000Z'
-  )
-  // DST fall-back picks the earlier occurrence in both positive- and negative-offset zones.
-  assert.equal(
-    computeNextRunAt({ type: 'fixed_time', timeOfDay: '02:30' }, Date.parse('2026-10-25T00:15:00Z'), 'Europe/Berlin'),
-    '2026-10-25T00:30:00.000Z'
-  )
-  assert.equal(
-    computeNextRunAt({ type: 'fixed_time', timeOfDay: '01:30' }, Date.parse('2026-11-01T05:15:00Z'), 'America/New_York'),
-    '2026-11-01T05:30:00.000Z'
-  )
-  // Omitted timeZone uses the host local timezone and agrees with explicit local timeZone.
-  const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone
-  assert.equal(
-    computeNextRunAt({ type: 'fixed_time', timeOfDay: '14:15', weekdays: [1, 3, 5] }, now),
-    computeNextRunAt({ type: 'fixed_time', timeOfDay: '14:15', weekdays: [1, 3, 5] }, now, localTz)
-  )
+const scheduleArgs = (spec = '0 9 * * *') => [spec, 'agentapi', 'new-conversation', '--', 'Go']
+const scheduleSidecar = (fields = {}) => ({ builtin: 'schedule', args: scheduleArgs(), ...fields })
+
+function runCli(args, env = {}) {
+  return execFileSync(process.execPath, [resolve(import.meta.dirname, '../src/cli.js'), ...args],
+    { encoding: 'utf8', stdio: 'pipe', env: { ...process.env, ...env } })
+}
+
+test('the CLI converts a schedule to the time zone of the host', t => {
+  const { home, db } = fixture(t)
+  const source = automationSource(home, {
+    config: { job: { enabled: true } },
+    sidecars: { job: scheduleSidecar({ args: scheduleArgs('CRON_TZ=Asia/Tokyo 0 9 * * *') }) }
+  })
+  runCli(['antigravity', '--apply', '--enable-tasks', '--source-home', source, '--t3-home', home, '--map', `job=${home}`],
+    { TZ: 'Asia/Kolkata' })
+  const task = db.prepare('SELECT schedule_json, next_run_at FROM scheduled_tasks').get()
+  assert.deepEqual(JSON.parse(task.schedule_json), fixedTime('05:30'))
+  assert.match(task.next_run_at, /T00:00:00\.000Z$/, 'next_run_at at 05:30 in Asia/Kolkata')
 })
 
 test('Antigravity imports scheduled automations with mapping, disabled default, --enable-tasks, and idempotent replay', async t => {
@@ -1268,7 +1270,8 @@ test('Antigravity imports scheduled automations with mapping, disabled default, 
     'Unresolved workspace: project daemon-ignored (session daemon-run-1). To import it, add --map "daemon-ignored=PATH"',
     'Unresolved scheduled task workspace: config-only-link. To import it, add --map "config-only-link=PATH" or --map "automations=PATH"',
     'Unresolved scheduled task workspace: daily-apm. To import it, add --map "daily-apm=PATH" or --map "automations=PATH"',
-    'Unresolved scheduled task workspace: paused-job. To import it, add --map "paused-job=PATH" or --map "automations=PATH"'
+    'Unresolved scheduled task workspace: paused-job. To import it, add --map "paused-job=PATH" or --map "automations=PATH"',
+    'Scheduled task repo-check: T3 Code keeps only the 2-hour period of "0 */2 * * *" and counts it from the import or from the moment you enable the task, not from the clock.'
   ])
 
   // Priority: --map <sidecar-id> and --map <projectId> beat --map automations; non-schedule daemon stays unresolved.
@@ -1285,6 +1288,8 @@ test('Antigravity imports scheduled automations with mapping, disabled default, 
     'Skipping Antigravity scheduled task (unsupported command): custom-gate',
     'Skipping Antigravity scheduled task (unsupported schedule): monthly-unsupported 0 9 1 * *',
     'Unresolved workspace: project daemon-ignored (session daemon-run-1). To import it, add --map "daemon-ignored=PATH"',
+    'Scheduled task paused-job: T3 Code keeps only the 1-hour period of "@hourly" and counts it from the import or from the moment you enable the task, not from the clock.',
+    'Scheduled task repo-check: T3 Code keeps only the 2-hour period of "0 */2 * * *" and counts it from the import or from the moment you enable the task, not from the clock.',
     'Backup: ' + applied.snapshot
   ])
 
@@ -1339,25 +1344,27 @@ test('Antigravity imports scheduled automations with mapping, disabled default, 
   assert.equal(threadRoots.get('repo-run-1'), wsProj)
   assert.equal(threadRoots.get('daemon-run-1'), undefined)
 
-  // Re-running skips existing tasks and writes no backup.
+  // Re-running skips existing tasks, writes no backup, and does not repeat the notes about them.
+  stderr.length = 0
   const replay = await antigravity(sourceHome, (rows, tasks) => migrate(rows, { home, apply: true, maps }, tasks))
   assert.equal(replay.totals.tasks, 0)
   assert.equal(replay.totals.existingTasks, 5)
   assert.equal(replay.snapshot, undefined)
+  assert.deepEqual(stderr.filter(line => line.startsWith('Scheduled task ')), [])
 
   // --enable-tasks enables only tasks enabled in config.json and populates deterministic next_run_at.
   db.exec('DELETE FROM scheduled_tasks')
   const before = Date.now()
   const enabledRun = await antigravity(sourceHome, (rows, tasks) => migrate(rows, {
-    home, apply: true, maps, enableTasks: true, timeZone: 'UTC'
+    home, apply: true, maps, enableTasks: true
   }, tasks))
   const after = Date.now()
   assert.equal(enabledRun.totals.tasks, 5)
   const enabledRows = new Map(db.prepare('SELECT task_id, enabled, next_run_at FROM scheduled_tasks').all().map(r => [r.task_id, r]))
   const apmNext = enabledRows.get('antigravity-schedule:daily-apm').next_run_at
   const apmValid = new Set([
-    computeNextRunAt({ type: 'fixed_time', timeOfDay: '10:00', weekdays: [1, 2, 3, 4, 5] }, before, 'UTC'),
-    computeNextRunAt({ type: 'fixed_time', timeOfDay: '10:00', weekdays: [1, 2, 3, 4, 5] }, after, 'UTC')
+    computeNextRunAt({ type: 'fixed_time', timeOfDay: '10:00', weekdays: [1, 2, 3, 4, 5] }, before),
+    computeNextRunAt({ type: 'fixed_time', timeOfDay: '10:00', weekdays: [1, 2, 3, 4, 5] }, after)
   ])
   assert.equal(enabledRows.get('antigravity-schedule:daily-apm').enabled, 1)
   assert.ok(apmValid.has(apmNext), `daily-apm next_run_at ${apmNext} not in ${[...apmValid].join(', ')}`)

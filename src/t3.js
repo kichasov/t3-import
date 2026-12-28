@@ -7,88 +7,32 @@ import { canonical, locateProjects } from './projects.js'
 import { reportSkipped } from './source.js'
 
 const MIN_SCHEMA = 133 // T3 Code 0.1.15
-const MAX_SCHEMA = 190 // T3 Code 0.1.18-nightly (migration 190); the 0.1.17 release is at 164
+const MAX_SCHEMA = 190 // the highest migration tested; T3 Code 0.1.17 is at 164
 // The defaults of the T3 Code 0.1.15 to 0.1.17 releases, for sessions whose source names no
 // model. T3 Code gives a thread without a selection its Codex default, so Codex needs no entry.
 const DEFAULT_MODELS = { antigravity: 'antigravity-default', claudeAgent: 'claude-opus-5-5' }
 const iso = time => new Date(time).toISOString()
 
-function tzDateParts(timeZone, ms) {
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone, hourCycle: 'h23',
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit',
-    weekday: 'short'
-  })
-  const parts = Object.fromEntries(fmt.formatToParts(new Date(ms)).map(p => [p.type, p.value]))
-  const weekDays = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }
-  return {
-    year: Number(parts.year), month: Number(parts.month), day: Number(parts.day),
-    hour: Number(parts.hour) % 24, minute: Number(parts.minute), second: Number(parts.second),
-    weekDay: weekDays[parts.weekday]
-  }
-}
-
-function tzOffsetMs(timeZone, ms) {
-  const p = tzDateParts(timeZone, ms)
-  const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second)
-  return asUtc - Math.floor(ms / 1000) * 1000
-}
-
-function zonedWallTimeToUtc(timeZone, year, month, day, hour, minute) {
-  const targetWall = Date.UTC(year, month - 1, day, hour, minute, 0)
-  // Sample offsets 36h before and after so DST transitions stay cleanly bracketed across all timezones.
-  const candBefore = targetWall - tzOffsetMs(timeZone, targetWall - 36 * 3600000)
-  const candAfter = targetWall - tzOffsetMs(timeZone, targetWall + 36 * 3600000)
-  const matches = ms => {
-    const p = tzDateParts(timeZone, ms)
-    return p.year === year && p.month === month && p.day === day && p.hour === hour && p.minute === minute
-  }
-  const beforeOk = matches(candBefore)
-  const afterOk = matches(candAfter)
-  if (beforeOk && afterOk) return Math.min(candBefore, candAfter)
-  if (beforeOk) return candBefore
-  if (afterOk) return candAfter
-  // Non-existent DST spring-forward wall time: shift forward past the gap, matching JS Date.
-  return candBefore
-}
-
-export function computeNextRunAt(schedule, nowMs, timeZone) {
-  if (!schedule || typeof schedule !== 'object') return null
+/**
+ * Returns the first run of a schedule after `nowMs` as an ISO string, or null when the schedule is invalid.
+ *
+ * T3 Code computes the later runs with `nextScheduledRunAt`, which also reads a time of day in the zone of its host.
+ */
+export function computeNextRunAt(schedule, nowMs) {
   if (schedule.type === 'interval') {
     return Number.isSafeInteger(schedule.everyMs) && schedule.everyMs >= 60000
       ? iso(nowMs + schedule.everyMs)
       : null
   }
-  if (schedule.type !== 'fixed_time' || typeof schedule.timeOfDay !== 'string') return null
   const m = schedule.timeOfDay.match(/^([01]?\d|2[0-3]):([0-5]\d)$/)
   if (!m) return null
-  const hour = Number(m[1]), minute = Number(m[2])
-  const days = Array.isArray(schedule.weekdays) && schedule.weekdays.length ? new Set(schedule.weekdays) : null
-  let best = null
-  if (timeZone) {
-    const base = tzDateParts(timeZone, nowMs)
-    for (let offset = -1; offset <= 8; offset++) {
-      const ref = new Date(Date.UTC(base.year, base.month - 1, base.day + offset))
-      const candidate = zonedWallTimeToUtc(
-        timeZone, ref.getUTCFullYear(), ref.getUTCMonth() + 1, ref.getUTCDate(), hour, minute
-      )
-      if (candidate <= nowMs) continue
-      const candParts = tzDateParts(timeZone, candidate)
-      if (days && !days.has(candParts.weekDay)) continue
-      if (best == null || candidate < best) best = candidate
-    }
-  } else {
-    const base = new Date(nowMs)
-    for (let offset = -1; offset <= 8; offset++) {
-      const d = new Date(base.getFullYear(), base.getMonth(), base.getDate() + offset, hour, minute, 0, 0)
-      const candidate = d.getTime()
-      if (candidate <= nowMs) continue
-      if (days && !days.has(d.getDay())) continue
-      if (best == null || candidate < best) best = candidate
-    }
+  const days = schedule.weekdays?.length ? new Set(schedule.weekdays) : null
+  const base = new Date(nowMs)
+  for (let offset = -1; offset <= 8; offset++) {
+    const run = new Date(base.getFullYear(), base.getMonth(), base.getDate() + offset, Number(m[1]), Number(m[2]))
+    if (run.getTime() > nowMs && (!days || days.has(run.getDay()))) return iso(run)
   }
-  return best == null ? null : iso(best)
+  return null
 }
 
 function createProject(db, root, now) {
@@ -175,7 +119,7 @@ function validateScheduledTasksTable(db) {
 function writeScheduledTask(db, project, task, now, options) {
   const title = (task.title || task.sidecarId || task.id).trim().replace(/\s+/g, ' ').slice(0, 150)
   const enabled = Boolean(options.enableTasks && task.enabled)
-  const nextRunAt = enabled ? computeNextRunAt(task.schedule, now, options.timeZone) : null
+  const nextRunAt = enabled ? computeNextRunAt(task.schedule, now) : null
   const created = iso(Number.isFinite(task.created) ? task.created : now)
   const updated = iso(Number.isFinite(task.updated) ? task.updated : now)
   const model = task.model || DEFAULT_MODELS[task.provider]
@@ -267,6 +211,7 @@ export async function migrate(source, options, scheduledTasks = []) {
         }
         if (seenTasks.has(task.id) || knownTask.get(task.id)) { totals.existingTasks++; continue }
         seenTasks.add(task.id)
+        if (task.scheduleNote) console.error(`Scheduled task ${task.sidecarId}: ${task.scheduleNote}.`)
         pendingTasks.push(task)
         taskCounts.set(task.root, (taskCounts.get(task.root) ?? 0) + 1)
         totals.tasks++
