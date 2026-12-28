@@ -364,7 +364,13 @@ function readJsonFile(path, label) {
   }
 }
 
-const isFile = path => statSync(path, { throwIfNoEntry: false })?.isFile() === true
+function isFile(path) {
+  try { return statSync(path, { throwIfNoEntry: false })?.isFile() === true }
+  catch (error) {
+    console.error('Skipping unreadable Antigravity config file:', path, error.message)
+    return false
+  }
+}
 
 function readAntigravityConfig(home) {
   const resolvedHome = resolve(home)

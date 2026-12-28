@@ -1590,11 +1590,14 @@ for (const [name, workspace, maps, expected] of [
   ['a linked worktree mapped by path to the main checkout', 'wt', { wt: 'repo' }, { root: 'repo', strategy: { type: 'root' } }],
   ['a linked worktree given with --map, as a project of its own', 'own', { job: 'wt' }, { root: 'wt', strategy: { type: 'root' } }],
   ['a repository folder given with --map', 'own', { job: 'repo/sub' }, { root: 'repo/sub', strategy: { type: 'root' } }],
-  ['a deleted folder mapped to an existing one', 'repo/gone', { job: 'mapped' }, { root: 'mapped', strategy: { type: 'root' } }]
+  ['a deleted folder mapped to an existing one', 'repo/gone', { job: 'mapped' }, { root: 'mapped', strategy: { type: 'root' } }],
+  ['a folder under .claude/worktrees outside a repository', 'own/.claude/worktrees/x', {},
+    { root: 'own/.claude/worktrees/x', strategy: { type: 'root' } }]
 ]) {
   test('a scheduled task runs in ' + name, async t => {
     const { tasks } = await importAutomations(t, ({ at, uri }) => {
       repoWithWorktree(at)
+      mkdirSync(at('own/.claude/worktrees/x'), { recursive: true })
       return { sidecars: { job: scheduleSidecar({ agent_permissions: { workspace_uris: [uri(workspace)] } }) } }
     }, at => Object.fromEntries(Object.entries(maps).map(([key, dir]) => [key === 'wt' ? at(key) : key, at(dir)])))
     const { worktreePath, ...strategy } = JSON.parse(tasks.job.workspace_strategy_json)
@@ -1674,6 +1677,20 @@ test('a preview leaves the tasks it is given unchanged for the import after it',
   assert.equal(db.prepare('SELECT enabled FROM scheduled_tasks').get().enabled, 1)
 })
 
+test('a second import counts a task as existing after its folder is deleted', async t => {
+  const { home } = fixture(t)
+  const cwd = join(home, 'gone-later')
+  mkdirSync(cwd)
+  const task = {
+    id: 'job', sidecarId: 'job', provider: 'antigravity', title: 'Job', prompt: 'Go', enabled: true, mapKeys: [],
+    schedule: { type: 'interval', everyMs: 3600000 }, threadMode: 'new_thread', cwd, created: 1000, updated: 2000
+  }
+  await migrate([], { home, apply: true }, [task])
+  rmSync(cwd, { recursive: true })
+  const { totals } = await migrate([], { home, apply: true }, [task])
+  assert.deepEqual({ existing: totals.existingTasks, unresolved: totals.unresolvedTasks }, { existing: 1, unresolved: 0 })
+})
+
 for (const [profile, tasks] of [
   ['antigravity', 1], ['antigravity-cli', 1], ['antigravity-ide', 1], ['antigravity.bak', 0], ['antigravity-cli.bak', 0]
 ]) {
@@ -1689,6 +1706,17 @@ for (const [profile, tasks] of [
     ] })
   })
 }
+
+test('a sidecar.json that cannot be examined is reported, and the other tasks and conversations are imported', async t => {
+  const { tasks, threads, stderr } = await importAutomations(t, ({ at, uri }) => {
+    mkdirSync(at('gemini/config/sidecars/bad'), { recursive: true })
+    symlinkSync('sidecar.json', at('gemini/config/sidecars/bad/sidecar.json'))
+    return oneJob(folder(uri('project')))
+  })
+  assert.deepEqual({ tasks: Object.keys(tasks), threads }, { tasks: ['job'], threads: { run: 'project' } })
+  assert.equal(stderr.length, 1, stderr.join('\n'))
+  assert.match(stderr[0], /^Skipping unreadable Antigravity config file: gemini\/config\/sidecars\/bad\/sidecar\.json /)
+})
 
 test('Antigravity handles malformed config files, non-directory entries, and does not leak sibling config into backups', async t => {
   const { home } = fixture(t)

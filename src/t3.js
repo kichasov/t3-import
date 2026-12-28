@@ -221,12 +221,12 @@ export async function migrate(source, options, scheduledTasks = []) {
       const knownTask = db.prepare('SELECT 1 FROM scheduled_tasks WHERE task_id = ? LIMIT 1')
       const seenTasks = new Set()
       for (const task of activeTasks) {
+        if (seenTasks.has(task.id) || knownTask.get(task.id)) { totals.existingTasks++; continue }
         if (!hasTaskFolder(task)) {
           totals.unresolvedTasks++
           console.error(unresolvedTaskMessage(task))
           continue
         }
-        if (seenTasks.has(task.id) || knownTask.get(task.id)) { totals.existingTasks++; continue }
         seenTasks.add(task.id)
         // A mapping to the main checkout of the same repository also moves the task out of the linked worktree.
         if (task.mapped) delete task.worktree
