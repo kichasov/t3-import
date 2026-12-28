@@ -20,8 +20,8 @@ node src/cli.js antigravity --list
 
 The default mode reads the selected profile and reports how many threads, messages, and scheduled tasks would be
 imported, and how many of the tasks would be enabled. Review the project paths, new project count, empty histories,
-skipped sessions, unresolved workspaces, and the messages about scheduled tasks before applying. A skipped session is one
-whose history cannot be read in full; the output gives the reason for each.
+skipped sessions, unresolved workspaces, and the messages about scheduled tasks before applying. A skipped session is
+one whose history cannot be read in full; the output gives the reason for each.
 The Claude reader scans all top-level session logs even when you select a single project.
 
 ## Import
@@ -73,9 +73,9 @@ It does not append messages or change the archive status of previously imported 
   sibling profile that the database names, such as `antigravity-cli`. If you have only the Antigravity CLI, pass
   `--source-home "$HOME/.gemini/antigravity-cli"`. Title overrides and archive state come from
   `annotations/<id>.pbtxt` (including `archival_status_timestamp`, with explicit
-  `archived: false` overriding stale search-index entries) and `conversations_fts`. A conversation without a workspace
-  URI goes to the folder of its Antigravity project in `../config/projects`. If the project has no folder, map the
-  conversation with `--map`: the message about the unresolved workspace names the key.
+  `archived: false` overriding stale search-index entries) and `conversations_fts`. A conversation without a local
+  workspace URI goes to the folder of its Antigravity project in `../config/projects`. If the project has no folder, map
+  the conversation with `--map`: the message about the unresolved workspace names the key.
 - All three readers import text history. Images become placeholders, and so do other Antigravity attachments. Tool calls,
   reasoning, file changes and provider resume bindings are outside the import. Continuing a thread in T3 can start a new
   provider session. A session with no recorded model gets the default model that T3 Code 0.1.17 uses
@@ -132,8 +132,9 @@ A task runs in the first folder that applies:
 
 1. The `--map` target for its source folder, its sidecar ID, its project ID, or, if it has no local source folder,
    `automations`.
-2. The first existing local folder in `agent_permissions.workspace_uris`. The importer reports the other folders.
-   If the list names no existing local folder, the task stays unresolved.
+2. The first existing local folder in `agent_permissions.workspace_uris`. The importer reports the other folders
+   unless they lie inside the one the task runs in. If the list names no existing local folder, the task stays
+   unresolved.
 3. The folder of its Antigravity project in `../config/projects/<projectId>.json`.
 
 The folder must exist. A task whose folder is missing is reported as unresolved and not imported. A `--map` target is

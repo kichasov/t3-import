@@ -1,9 +1,15 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path'
 
 export function canonical(path) {
   return existsSync(path) ? realpathSync(path) : normalize(path)
+}
+
+/** Checks for an existing directory. A path that cannot be examined, such as a symlink loop, is not one. */
+export function isDirectory(path) {
+  try { return statSync(path).isDirectory() }
+  catch { return false }
 }
 
 function git(path, ...args) {
@@ -77,9 +83,10 @@ export function locateProjects(sessions, projects, overrides = new Map(), repos)
   }
   for (const s of sessions) {
     const keys = [s.cwd, s.cwd && isAbsolute(s.cwd) && resolve(s.cwd), s.remote, ...(s.mapKeys ?? [])]
-    const override = normalizedOverrides.get(keys.find(key => normalizedOverrides.has(key)))
+    const mapped = keys.find(key => normalizedOverrides.has(key))
+    const override = normalizedOverrides.get(mapped)
     if (override) {
-      s.mapped = true
+      s.mapped = mapped
       if (s.root !== override) delete s.worktree
       s.root = override
     }

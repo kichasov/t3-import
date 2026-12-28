@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isDirectory } from './projects.js'
 import { jsonRows, requireSource, UnreadableSession } from './source.js'
 
 const USER_REQUEST = /^\s*<USER_REQUEST>\r?\n?([\s\S]*)<\/USER_REQUEST>/
@@ -363,7 +364,6 @@ function readJsonFile(path, label) {
   }
 }
 
-const isDirectory = path => statSync(path, { throwIfNoEntry: false })?.isDirectory() === true
 const isFile = path => statSync(path, { throwIfNoEntry: false })?.isFile() === true
 
 function readAntigravityConfig(home) {
@@ -464,7 +464,9 @@ function readAntigravityConfig(home) {
       const uris = spec.agent_permissions?.workspace_uris
       const folders = distinctFolders(uris)
       const local = folders.length ? [...new Set(uris.map(fileUriPath).filter(Boolean))] : []
-      const cwd = folders.length ? local.find(isDirectory) ?? local[0] : projects.get(projectId)?.cwd
+      const firstExisting = local.findIndex(isDirectory)
+      const cwd = folders.length ? local[Math.max(firstExisting, 0)] : projects.get(projectId)?.cwd
+      const missing = firstExisting < 0 ? local : local.slice(0, firstExisting)
       const grants = spec.agent_permissions?.access_grants
       const stat = statSync(specPath)
       const updated = Math.floor(stat.mtimeMs)
@@ -483,8 +485,7 @@ function readAntigravityConfig(home) {
         model: parsedArgs.model,
         cwd,
         folders,
-        // A mapping of a missing folder still applies when a later folder exists.
-        mapKeys: [...local.slice(0, local.indexOf(cwd)), sidecarId, projectId, !cwd && 'automations'].filter(Boolean),
+        mapKeys: [...missing, sidecarId, projectId, !cwd && 'automations'].filter(Boolean),
         created,
         updated
       })

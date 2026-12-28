@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -1606,6 +1606,7 @@ for (const [name, workspace, maps, expected] of [
 for (const [name, workspaces, maps, reason] of [
   ['a deleted folder in a repository', ['repo/gone'], {}, 'repo/gone is not an existing directory. To import it, add --map "job=PATH"'],
   ['a deleted folder outside a repository', ['gone'], {}, 'gone is not an existing directory. To import it, add --map "job=PATH"'],
+  ['two deleted folders', ['gone', 'gone2'], {}, 'gone is not an existing directory. To import it, add --map "job=PATH"'],
   ['a file', ['repo/sub/file'], {}, 'repo/sub/file is not an existing directory. To import it, add --map "job=PATH"'],
   ['a mapping to a missing folder', ['repo'], { job: 'gone' }, 'gone, given with --map, is not an existing directory'],
   ['a workspace that is only remote', ['vscode-remote://host/x'], {},
@@ -1637,9 +1638,14 @@ test('a conversation in a deleted folder of a repository keeps the project of th
 for (const [name, workspaces, maps, root, leftOut] of [
   ['the first local folder', ['vscode-remote://host/x', 'own', 'own/', 'other'], {}, 'own', 'vscode-remote://host/x, other'],
   ['the first existing folder', ['gone', 'repo/sub/file', 'own'], {}, 'own', 'gone, repo/sub/file'],
-  ['the target for a missing folder', ['gone', 'own'], { gone: 'mapped' }, 'mapped'],
-  ['the target for one of two folders', ['own', 'other'], { own: 'mapped' }, 'mapped'],
-  ['the target for a sidecar ID', ['vscode-remote://host/x', 'own'], { job: 'mapped' }, 'mapped'],
+  ['the first existing folder', ['loop', 'own'], {}, 'own', 'loop'],
+  ['the target for a missing folder', ['gone', 'own'], { gone: 'mapped' }, 'mapped', 'own'],
+  ['the target for the second missing folder', ['gone', 'gone2'], { gone2: 'mapped' }, 'mapped', 'gone'],
+  ['the first folder despite a mapping of the missing one', ['own', 'gone'], { gone: 'mapped' }, 'own', 'gone'],
+  ['the first folder despite a mapping of the other one', ['own', 'other'], { other: 'mapped' }, 'own', 'other'],
+  ['the target for its only folder', ['own'], { job: 'mapped' }, 'mapped'],
+  ['the target for one of two folders', ['own', 'other'], { own: 'mapped' }, 'mapped', 'other'],
+  ['the target for a sidecar ID', ['vscode-remote://host/x', 'own'], { job: 'mapped' }, 'mapped', 'vscode-remote://host/x, own'],
   ['the repository of a subfolder and another folder', ['repo/sub', 'other'], {}, 'repo', 'other'],
   ['the repository of a subfolder and itself', ['repo/sub', 'repo'], {}, 'repo'],
   ['the repository of itself and a subfolder', ['repo', 'repo/sub'], {}, 'repo']
@@ -1647,6 +1653,7 @@ for (const [name, workspaces, maps, root, leftOut] of [
   test(`a scheduled task for ${workspaces.join(' and ')} runs in ${name}`, async t => {
     const { tasks, stderr } = await importAutomations(t, ({ at, uri }) => {
       repoWithWorktree(at)
+      symlinkSync('loop', at('loop'))
       const uris = workspaces.map(workspace => workspace.includes('://') ? workspace : uri(workspace))
       return { sidecars: { job: scheduleSidecar({ agent_permissions: { workspace_uris: uris } }) } }
     }, at => Object.fromEntries(Object.entries(maps).map(([key, dir]) => [key === 'job' ? key : at(key), at(dir)])))
@@ -1656,12 +1663,12 @@ for (const [name, workspaces, maps, root, leftOut] of [
   })
 }
 
-test('a preview leaves the enabled state of a task to the import after it', async t => {
+test('a preview leaves the tasks it is given unchanged for the import after it', async t => {
   const { home, db } = fixture(t)
-  const task = {
+  const task = Object.freeze({
     id: 'job', sidecarId: 'job', provider: 'antigravity', title: 'Job', prompt: 'Go', enabled: true,
     schedule: { type: 'interval', everyMs: 3600000 }, threadMode: 'new_thread', cwd: home, created: 1000, updated: 2000
-  }
+  })
   await migrate([], { home }, [task])
   await migrate([], { home, apply: true, enableTasks: true }, [task])
   assert.equal(db.prepare('SELECT enabled FROM scheduled_tasks').get().enabled, 1)
