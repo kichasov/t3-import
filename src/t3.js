@@ -1,6 +1,6 @@
 import { DatabaseSync, backup } from 'node:sqlite'
 import { existsSync, mkdtempSync, statSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, join, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { targetStatus } from './activity.js'
 import { canonical, locateProjects } from './projects.js'
@@ -13,10 +13,12 @@ const MAX_SCHEMA = 190 // the highest migration tested; T3 Code 0.1.17 is at 164
 // thread without a selection its Codex default, so Codex needs no entry.
 const DEFAULT_MODELS = { antigravity: 'antigravity-default', claudeAgent: 'claude-opus-5-5' }
 const isDirectory = path => statSync(path, { throwIfNoEntry: false })?.isDirectory() === true
+const isInside = (path, dir) => path === dir || path.startsWith(dir + sep)
 const iso = time => new Date(time).toISOString()
 
 /**
- * Returns the first run of a schedule after `nowMs` as an ISO string, or null when the schedule is invalid.
+ * Returns the first run of a schedule after `nowMs` as an ISO string, or null when the time of day or the
+ * interval is malformed.
  *
  * T3 Code computes the later runs with `nextScheduledRunAt`, which also reads a time of day in the zone of its host.
  */
@@ -103,10 +105,10 @@ function unresolvedTaskMessage(task) {
   return `${name}: ${reason}. ${mapHint(task.mapKeys)}`
 }
 
-/** Returns the folder that the automation names, or the mapped one, when it exists. */
-function taskFolder(task) {
+/** Checks that the folder the automation names, or the mapped one, is an existing directory. */
+function hasTaskFolder(task) {
   const folder = task.mapped ? task.root : task.cwd
-  return task.root && folder && isDirectory(folder) ? folder : undefined
+  return Boolean(task.root && folder && isDirectory(folder))
 }
 
 const SCHEDULED_TASK_COLUMNS = [
@@ -220,8 +222,7 @@ export async function migrate(source, options, scheduledTasks = []) {
       const knownTask = db.prepare('SELECT 1 FROM scheduled_tasks WHERE task_id = ? LIMIT 1')
       const seenTasks = new Set()
       for (const task of activeTasks) {
-        const folder = taskFolder(task)
-        if (!folder) {
+        if (!hasTaskFolder(task)) {
           totals.unresolvedTasks++
           console.error(unresolvedTaskMessage(task))
           continue
@@ -230,9 +231,10 @@ export async function migrate(source, options, scheduledTasks = []) {
         seenTasks.add(task.id)
         // A mapping to the main checkout of the same repository also moves the task out of the linked worktree.
         if (task.mapped) delete task.worktree
-        const dropped = task.folders?.filter(other => canonical(other) !== canonical(folder)) ?? []
+        const target = task.worktree ?? task.root
+        const dropped = task.mapped ? [] : (task.folders ?? []).filter(other => !isInside(canonical(other), target))
         if (dropped.length) {
-          console.error(`Scheduled task ${task.sidecarId}: T3 Code runs a task in one folder, here ${folder}. `
+          console.error(`Scheduled task ${task.sidecarId}: T3 Code runs a task in one folder, here ${target}. `
             + `Folders left out: ${dropped.join(', ')}.`)
         }
         if (task.scheduleNote) console.error(`Scheduled task ${task.sidecarId}: ${task.scheduleNote}.`)
@@ -241,9 +243,9 @@ export async function migrate(source, options, scheduledTasks = []) {
             + 'per-task permission list. The task is imported disabled, even with --enable-tasks. '
             + 'Review its permission mode in T3 Code before you enable it.')
         }
-        task.enabled = Boolean(options.enableTasks && task.enabled && !task.hasAccessGrants)
-        if (task.enabled) totals.enabledTasks++
-        pendingTasks.push(task)
+        const enabled = Boolean(options.enableTasks && task.enabled && !task.hasAccessGrants)
+        if (enabled) totals.enabledTasks++
+        pendingTasks.push({ ...task, enabled })
         taskCounts.set(task.root, (taskCounts.get(task.root) ?? 0) + 1)
         totals.tasks++
       }

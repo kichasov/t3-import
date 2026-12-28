@@ -334,7 +334,7 @@ function parseScheduleArgs(args) {
   for (let j = i; j < flagEnd; j++) {
     const token = args[j]
     if (token === '--model' || token.startsWith('--model=')) {
-      const raw = token === '--model' ? args.slice(++j, flagEnd)[0] : token.slice('--model='.length)
+      const raw = token === '--model' ? args[++j] : token.slice('--model='.length)
       const value = raw?.trim()
       if (!value || value.startsWith('-')) return { error: '--model has no model name' }
       // T3 Code has no tiers, so an alias leaves the choice to its default model.
@@ -344,7 +344,7 @@ function parseScheduleArgs(args) {
     } else {
       // Only a flag is named: any other argument can be a part of the prompt.
       const flag = token.match(/^(--?[\w-]+)(?:=[\s\S]*)?$/)?.[1]
-      return { error: flag ? `unsupported flag ${flag}` : 'unexpected argument before the prompt' }
+      return { error: flag ? `unsupported flag ${flag}` : 'unexpected argument besides the prompt' }
     }
   }
   if (dashDash !== -1) {
@@ -463,7 +463,8 @@ function readAntigravityConfig(home) {
       // Workspaces of the automation itself are never replaced by the folder of its project, even when none is local.
       const uris = spec.agent_permissions?.workspace_uris
       const folders = distinctFolders(uris)
-      const cwd = folders.length ? firstFileUriPath(uris) : projects.get(projectId)?.cwd
+      const local = folders.length ? [...new Set(uris.map(fileUriPath).filter(Boolean))] : []
+      const cwd = folders.length ? local.find(isDirectory) ?? local[0] : projects.get(projectId)?.cwd
       const grants = spec.agent_permissions?.access_grants
       const stat = statSync(specPath)
       const updated = Math.floor(stat.mtimeMs)
@@ -482,7 +483,8 @@ function readAntigravityConfig(home) {
         model: parsedArgs.model,
         cwd,
         folders,
-        mapKeys: [sidecarId, projectId, !cwd && 'automations'].filter(Boolean),
+        // A mapping of a missing folder still applies when a later folder exists.
+        mapKeys: [...local.slice(0, local.indexOf(cwd)), sidecarId, projectId, !cwd && 'automations'].filter(Boolean),
         created,
         updated
       })

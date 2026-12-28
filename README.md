@@ -94,7 +94,8 @@ a task in T3 Code, disable its original. `--enable-tasks` imports a task enabled
 enabled, so with this flag both copies run until you disable one.
 
 **Review permissions.** Imported tasks use the **Auto** permission mode, in which Antigravity approves routine actions
-itself and T3 Code asks you about the others. T3 Code has no counterpart for an automation's `access_grants`. A task
+itself and T3 Code asks you about the others. If your Antigravity version offers no Auto mode, T3 Code asks before
+commands and file changes. T3 Code has no counterpart for an automation's `access_grants`. A task
 that has them is reported and imported disabled, even with `--enable-tasks`.
 
 **Later imports.** An imported task is skipped by its ID on the next run, so `--enable-tasks` affects only new tasks;
@@ -109,8 +110,8 @@ expressions. It reports and skips the rest, such as monthly schedules and severa
 | Expression | Imported as |
 | --- | --- |
 | `M H * * *`, `M H * * DOW`, `@daily`, `@midnight`, `@weekly` | a local time, with weekdays if the expression has them |
-| `* * * * *`, `*/N * * * *` (N divides 60), `M * * * *`, `M */N * * *` (N divides 24), `@hourly` | an interval |
-| `@every` with whole hours, minutes, and seconds, such as `@every 1h30m` | an interval |
+| `* * * * *`, `*/N * * * *` (N below 60 that divides 60), `M * * * *`, `M */N * * *` (N below 24 that divides 24), `@hourly` | an interval |
+| `@every` of at least one minute in whole hours, minutes, and seconds, such as `@every 1h30m` | an interval |
 
 - An interval keeps the period and loses the clock times. T3 Code counts it from the import or from the moment you
   enable the task, so `0 * * * *` runs every hour but not on the hour. The importer reports each such task.
@@ -131,13 +132,14 @@ A task runs in the first folder that applies:
 
 1. The `--map` target for its source folder, its sidecar ID, its project ID, or, if it has no local source folder,
    `automations`.
-2. The first local folder in `agent_permissions.workspace_uris`. The importer reports the folders it leaves out. If the
-   list has no local folder, the task stays unresolved.
+2. The first existing local folder in `agent_permissions.workspace_uris`. The importer reports the other folders.
+   If the list names no existing local folder, the task stays unresolved.
 3. The folder of its Antigravity project in `../config/projects/<projectId>.json`.
 
-The folder must exist. A task whose folder is missing is reported as unresolved and not imported. In a Git repository
-the task runs in the root of the checkout. A task in a linked worktree belongs to the project of the main checkout and
-runs in that worktree.
+The folder must exist. A task whose folder is missing is reported as unresolved and not imported. A `--map` target is
+used as given and becomes the project folder. For a folder that Antigravity recorded in a Git repository, the task runs
+in the root of the checkout. If that checkout is a linked worktree, the task belongs to the project of the main checkout
+and runs in the worktree.
 
 ### CLI inactivity
 

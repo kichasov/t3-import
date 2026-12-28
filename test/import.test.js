@@ -1452,8 +1452,8 @@ for (const [name, args, reason] of [
   ['an option in place of a model after "="', ['--model=--unknown', '--', 'secret'], '--model has no model name'],
   ['an empty model', ['--model=', '--', 'secret'], '--model has no model name'],
   ['a model flag at the end', ['--model'], '--model has no model name'],
-  ['a prompt that starts with a dash', ['- secret list'], 'unexpected argument before the prompt'],
-  ['a second prompt', ['secret', 'secret'], 'unexpected argument before the prompt'],
+  ['a prompt that starts with a dash', ['- secret list'], 'unexpected argument besides the prompt'],
+  ['a second prompt', ['secret', 'secret'], 'unexpected argument besides the prompt'],
   ['no prompt', [], 'missing prompt'],
   ['a blank prompt', ['--', ' '], 'missing prompt']
 ]) {
@@ -1551,16 +1551,24 @@ for (const [name, files, maps, expected] of [
   })
 }
 
-test('every --map key offered for an unresolved automation or conversation resolves it', async t => {
-  const { stderr } = await importAutomations(t, () => ({
-    ...twoJobs({}), conversations: [run, { id: 'plain', projectId: 'outside-of-project' }]
-  }))
+test('an unresolved automation or conversation is reported with the --map keys that resolve it', async t => {
+  const files = () => ({ ...twoJobs({}), conversations: [run, { id: 'plain', projectId: 'outside-of-project' }] })
+  const { stderr } = await importAutomations(t, files)
   assert.deepEqual(stderr, [
     'Unresolved workspace: outside-of-project (session plain). To import it, add --map "outside-of-project=PATH"',
     'Unresolved workspace: p1 (session run). To import it, add --map "p1=PATH" or --map "automations=PATH"',
     'Unresolved workspace of scheduled task joba: no local folder recorded. To import it, add --map "joba=PATH" or --map "automations=PATH"',
     'Unresolved workspace of scheduled task jobb: no local folder recorded. To import it, add --map "jobb=PATH" or --map "automations=PATH"'
   ])
+  const placed = {}
+  for (const key of new Set(stderr.join().match(/(?<=--map ")[^=]+/g))) {
+    const { tasks, threads } = await importAutomations(t, files, at => ({ [key]: at('mapped') }))
+    placed[key] = [...Object.keys(tasks), ...Object.keys(threads)].sort()
+  }
+  assert.deepEqual(placed, {
+    'outside-of-project': ['plain'], p1: ['joba', 'jobb', 'run'], automations: ['joba', 'jobb', 'run'],
+    joba: ['joba'], jobb: ['jobb']
+  })
 })
 
 /** Creates `repo` with a linked worktree `wt` beside it, both holding a folder `sub`. */
@@ -1580,6 +1588,8 @@ for (const [name, workspace, maps, expected] of [
   ['a folder in a linked worktree', 'wt/sub', {}, { root: 'repo', strategy: { type: 'existing_worktree', worktreePath: 'wt' } }],
   ['a linked worktree mapped by ID to the main checkout', 'wt', { job: 'repo' }, { root: 'repo', strategy: { type: 'root' } }],
   ['a linked worktree mapped by path to the main checkout', 'wt', { wt: 'repo' }, { root: 'repo', strategy: { type: 'root' } }],
+  ['a linked worktree given with --map, as a project of its own', 'own', { job: 'wt' }, { root: 'wt', strategy: { type: 'root' } }],
+  ['a repository folder given with --map', 'own', { job: 'repo/sub' }, { root: 'repo/sub', strategy: { type: 'root' } }],
   ['a deleted folder mapped to an existing one', 'repo/gone', { job: 'mapped' }, { root: 'mapped', strategy: { type: 'root' } }]
 ]) {
   test('a scheduled task runs in ' + name, async t => {
@@ -1624,14 +1634,37 @@ test('a conversation in a deleted folder of a repository keeps the project of th
   assert.deepEqual(threads, { run: 'repo' })
 })
 
-test('a scheduled task with several workspaces runs in the first local one and reports the others', async t => {
-  const { tasks, stderr } = await importAutomations(t, ({ uri }) => ({ sidecars: { job: scheduleSidecar({
-    agent_permissions: { workspace_uris: ['vscode-remote://host/x', uri('own'), uri('own') + '/', uri('other')] }
-  }) } }))
-  assert.equal(tasks.job.root, 'own')
-  assert.deepEqual(stderr, [
-    'Scheduled task job: T3 Code runs a task in one folder, here own. Folders left out: vscode-remote://host/x, other.'
-  ])
+for (const [name, workspaces, maps, root, leftOut] of [
+  ['the first local folder', ['vscode-remote://host/x', 'own', 'own/', 'other'], {}, 'own', 'vscode-remote://host/x, other'],
+  ['the first existing folder', ['gone', 'repo/sub/file', 'own'], {}, 'own', 'gone, repo/sub/file'],
+  ['the target for a missing folder', ['gone', 'own'], { gone: 'mapped' }, 'mapped'],
+  ['the target for one of two folders', ['own', 'other'], { own: 'mapped' }, 'mapped'],
+  ['the target for a sidecar ID', ['vscode-remote://host/x', 'own'], { job: 'mapped' }, 'mapped'],
+  ['the repository of a subfolder and another folder', ['repo/sub', 'other'], {}, 'repo', 'other'],
+  ['the repository of a subfolder and itself', ['repo/sub', 'repo'], {}, 'repo'],
+  ['the repository of itself and a subfolder', ['repo', 'repo/sub'], {}, 'repo']
+]) {
+  test(`a scheduled task for ${workspaces.join(' and ')} runs in ${name}`, async t => {
+    const { tasks, stderr } = await importAutomations(t, ({ at, uri }) => {
+      repoWithWorktree(at)
+      const uris = workspaces.map(workspace => workspace.includes('://') ? workspace : uri(workspace))
+      return { sidecars: { job: scheduleSidecar({ agent_permissions: { workspace_uris: uris } }) } }
+    }, at => Object.fromEntries(Object.entries(maps).map(([key, dir]) => [key === 'job' ? key : at(key), at(dir)])))
+    assert.deepEqual({ root: tasks.job.root, stderr }, { root, stderr: leftOut ? [
+      `Scheduled task job: T3 Code runs a task in one folder, here ${root}. Folders left out: ${leftOut}.`
+    ] : [] })
+  })
+}
+
+test('a preview leaves the enabled state of a task to the import after it', async t => {
+  const { home, db } = fixture(t)
+  const task = {
+    id: 'job', sidecarId: 'job', provider: 'antigravity', title: 'Job', prompt: 'Go', enabled: true,
+    schedule: { type: 'interval', everyMs: 3600000 }, threadMode: 'new_thread', cwd: home, created: 1000, updated: 2000
+  }
+  await migrate([], { home }, [task])
+  await migrate([], { home, apply: true, enableTasks: true }, [task])
+  assert.equal(db.prepare('SELECT enabled FROM scheduled_tasks').get().enabled, 1)
 })
 
 for (const [profile, tasks] of [
