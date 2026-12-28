@@ -59,8 +59,9 @@ export function locateProjects(sessions, projects, overrides = new Map(), repos)
       register(repo.root, s.remote)
     } else {
       const marker = sep + '.claude' + sep + 'worktrees' + sep
-      // An existing folder of a scheduled task is where it runs, so the parent does not replace it.
-      if (path.includes(marker) && !(s.schedule && isDirectory(path))) {
+      // The rules for deleted worktrees do not move a scheduled task out of an existing folder.
+      if (s.schedule && isDirectory(path)) s.fallback = path
+      else if (path.includes(marker)) {
         const parent = canonical(path.split(marker)[0])
         s.root = checkout(parent)?.root ?? parent
         register(s.root, s.remote)

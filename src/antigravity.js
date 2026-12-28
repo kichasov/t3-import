@@ -372,6 +372,14 @@ function isFile(path) {
   }
 }
 
+function readConfigDir(path) {
+  try { return readdirSync(path, { withFileTypes: true }) }
+  catch (error) {
+    console.error('Skipping unreadable Antigravity config directory:', path, error.message)
+    return []
+  }
+}
+
 function readAntigravityConfig(home) {
   const resolvedHome = resolve(home)
   const parentDir = dirname(resolvedHome)
@@ -422,7 +430,7 @@ function readAntigravityConfig(home) {
 
   const projectsDir = join(configDir, 'projects')
   if (isDirectory(projectsDir)) {
-    const projectEntries = readdirSync(projectsDir, { withFileTypes: true })
+    const projectEntries = readConfigDir(projectsDir)
       .filter(e => e.isFile() && e.name.endsWith('.json'))
       .sort((a, b) => a.name.localeCompare(b.name))
     for (const entry of projectEntries) {
@@ -444,7 +452,7 @@ function readAntigravityConfig(home) {
 
   const sidecarsDir = join(configDir, 'sidecars')
   if (isDirectory(sidecarsDir)) {
-    const entries = readdirSync(sidecarsDir, { withFileTypes: true })
+    const entries = readConfigDir(sidecarsDir)
       .filter(e => e.isDirectory())
       .sort((a, b) => a.name.localeCompare(b.name))
     for (const entry of entries) {

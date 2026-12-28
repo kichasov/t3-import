@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -1592,12 +1592,14 @@ for (const [name, workspace, maps, expected] of [
   ['a repository folder given with --map', 'own', { job: 'repo/sub' }, { root: 'repo/sub', strategy: { type: 'root' } }],
   ['a deleted folder mapped to an existing one', 'repo/gone', { job: 'mapped' }, { root: 'mapped', strategy: { type: 'root' } }],
   ['a folder under .claude/worktrees outside a repository', 'own/.claude/worktrees/x', {},
-    { root: 'own/.claude/worktrees/x', strategy: { type: 'root' } }]
+    { root: 'own/.claude/worktrees/x', strategy: { type: 'root' } }],
+  ['a folder under .codex/worktrees outside a repository', 'own/.codex/worktrees/x', {},
+    { root: 'own/.codex/worktrees/x', strategy: { type: 'root' } }]
 ]) {
   test('a scheduled task runs in ' + name, async t => {
     const { tasks } = await importAutomations(t, ({ at, uri }) => {
       repoWithWorktree(at)
-      mkdirSync(at('own/.claude/worktrees/x'), { recursive: true })
+      for (const tool of ['.claude', '.codex']) mkdirSync(at(`own/${tool}/worktrees/x`), { recursive: true })
       return { sidecars: { job: scheduleSidecar({ agent_permissions: { workspace_uris: [uri(workspace)] } }) } }
     }, at => Object.fromEntries(Object.entries(maps).map(([key, dir]) => [key === 'wt' ? at(key) : key, at(dir)])))
     const { worktreePath, ...strategy } = JSON.parse(tasks.job.workspace_strategy_json)
@@ -1629,6 +1631,14 @@ for (const [name, workspaces, maps, reason] of [
       { tasks: {}, unresolved: 1, stderr: ['Unresolved workspace of scheduled task job: ' + reason] })
   })
 }
+
+test('a conversation in an existing folder under .claude/worktrees outside a repository belongs to the parent folder', async t => {
+  const { threads } = await importAutomations(t, ({ at, uri }) => {
+    mkdirSync(at('own/.claude/worktrees/x'), { recursive: true })
+    return { conversations: [{ id: 'run', uris: JSON.stringify([uri('own/.claude/worktrees/x')]) }] }
+  })
+  assert.deepEqual(threads, { run: 'own' })
+})
 
 test('a conversation in a deleted folder of a repository keeps the project of the repository', async t => {
   const { threads } = await importAutomations(t, ({ at, uri }) => {
@@ -1705,6 +1715,37 @@ for (const [profile, tasks] of [
         + 'with a profile of that name.'
     ] })
   })
+}
+
+test('a second import without --map counts the task that --map placed as existing', async t => {
+  const { home } = fixture(t)
+  const task = {
+    id: 'job', sidecarId: 'job', provider: 'antigravity', title: 'Job', prompt: 'Go', enabled: true, mapKeys: ['job'],
+    schedule: { type: 'interval', everyMs: 3600000 }, threadMode: 'new_thread', created: 1000, updated: 2000
+  }
+  await migrate([], { home, apply: true, maps: new Map([['job', home]]) }, [task])
+  const { totals } = await migrate([], { home, apply: true }, [task])
+  assert.deepEqual({ existing: totals.existingTasks, unresolved: totals.unresolvedTasks }, { existing: 1, unresolved: 0 })
+})
+
+for (const dir of ['projects', 'sidecars']) {
+  test(`an unreadable config directory ${dir} is reported, and the conversations are imported`,
+    { skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'needs file permissions that apply' : false }, async t => {
+      const { home } = fixture(t)
+      const own = join(home, 'own')
+      mkdirSync(own)
+      const source = automationSource(home, { conversations: [{ id: 'run', uris: JSON.stringify([pathToFileURL(own).href]) }] })
+      const path = join(home, 'gemini/config', dir)
+      mkdirSync(path, { recursive: true })
+      chmodSync(path, 0)
+      const stderr = []
+      const log = t.mock.method(console, 'error', (...args) => stderr.push(args.join(' ')))
+      const sessions = await antigravity(source, rows => rows.map(row => row.id)).finally(() => chmodSync(path, 0o700))
+      log.mock.restore()
+      assert.deepEqual(sessions, ['run'])
+      assert.equal(stderr.length, 1, stderr.join('\n'))
+      assert.ok(stderr[0].startsWith(`Skipping unreadable Antigravity config directory: ${path} `), stderr[0])
+    })
 }
 
 test('a sidecar.json that cannot be examined is reported, and the other tasks and conversations are imported', async t => {
